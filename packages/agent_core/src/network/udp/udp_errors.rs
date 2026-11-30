@@ -29,6 +29,7 @@ pub struct UdpErrors {
     pub origin_reject_port_too_high: IntCounter,
     pub origin_send_io_error: IntCounter,
     pub origin_v1_proxy_protocol: IntCounter,
+    pub origin_no_outgoing_ipv4: IntCounter,
 }
 
 pub fn udp_errors() -> &'static UdpErrors {

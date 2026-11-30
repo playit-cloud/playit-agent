@@ -430,6 +430,8 @@ pub enum TunnelType {
 	MinecraftBedrock,
 	#[serde(rename = "nethernet")]
 	NetherNet,
+	#[serde(rename = "nethernet-with-signaling")]
+	NethernetWithSignaling,
 	#[serde(rename = "valheim")]
 	Valheim,
 	#[serde(rename = "terraria")]

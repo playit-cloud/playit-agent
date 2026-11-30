@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     num::NonZeroU64,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -10,9 +13,10 @@ use futures_util::future::join_all;
 use playit_agent_core::{
     network::{
         origin_lookup::{OriginIp, OriginLookup, OriginResource, OriginTarget},
+        outgoing_ipv4::outgoing_ipv4,
         udp::{
             packets::Packets, udp_channel::UdpChannel, udp_clients::UdpClients,
-            udp_settings::UdpSettings,
+            udp_errors::udp_errors, udp_settings::UdpSettings,
         },
     },
     stats::AgentStats,
@@ -522,6 +526,365 @@ async fn udp_tunnel_stress_reports_bitrate_by_packet_size() {
             outbound.elapsed.as_millis(),
         );
     }
+}
+
+/// An address of this machine that isn't loopback. The route lookup sends nothing.
+fn machine_ipv4() -> Ipv4Addr {
+    outgoing_ipv4().expect("these tests need a network interface with an IPv4 route")
+}
+
+/// Serializes the tests that make the address lookup fail: they share a process-wide counter.
+static NO_ADDRESS_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn no_outgoing_ipv4_count() -> u64 {
+    serde_json::to_value(udp_errors()).expect("serialize errors")["origin_no_outgoing_ipv4"]
+        .as_u64()
+        .expect("counter")
+}
+
+async fn clients_for_tunnel(
+    tunnel_type: Option<&str>,
+    local_ip: &str,
+    local_port: u16,
+    port_count: u16,
+    outgoing: impl Fn() -> std::io::Result<Ipv4Addr> + Send + Sync + 'static,
+) -> (UdpClients, AgentStats) {
+    let tunnel = serde_json::from_value(serde_json::json!({
+        "id": "00000000-0000-0000-0000-000000000000",
+        "internal_id": 42,
+        "name": "test",
+        "display_address": "public.example:44079",
+        "port_type": "both",
+        "port_count": port_count,
+        "tunnel_type": tunnel_type,
+        "tunnel_type_display": "test",
+        "agent_config": {"fields": [
+            {"name": "local_ip", "value": local_ip},
+            {"name": "local_port", "value": local_port.to_string()}
+        ]},
+        "disabled_reason": null
+    }))
+    .expect("tunnel config");
+    let lookup = Arc::new(OriginLookup::default());
+    lookup
+        .update(std::iter::once(
+            OriginResource::from_agent_tunnel(&tunnel).expect("resource"),
+        ))
+        .await;
+    let stats = AgentStats::new();
+    let clients = UdpClients::new(
+        UdpSettings::default(),
+        lookup,
+        Packets::new(64),
+        stats.clone(),
+    )
+    .with_outgoing_ipv4_lookup(outgoing);
+    (clients, stats)
+}
+
+async fn bind_origin(ip: IpAddr) -> UdpSocket {
+    UdpSocket::bind((ip, 0)).await.expect("bind origin server")
+}
+
+async fn handle_payload(clients: &mut UdpClients, flow: UdpFlow, payload: &[u8]) {
+    let mut packet = Packets::new(1).allocate().expect("packet");
+    packet.full_slice_mut()[..payload.len()].copy_from_slice(payload);
+    packet.set_len(payload.len()).expect("packet len");
+    clients.handle_tunneled_packet(1_000, flow, packet).await;
+}
+
+/// The first datagram `origin` holds must be the one sent here, so nothing arrived before it.
+async fn assert_nothing_received(origin: &UdpSocket) {
+    let sender = bind_origin(origin.local_addr().unwrap().ip()).await;
+    sender
+        .send_to(b"sentinel", origin.local_addr().unwrap())
+        .await
+        .expect("send sentinel");
+    let (len, _, bytes) = recv_from_socket(origin).await;
+    assert_eq!(&bytes[..len], b"sentinel");
+}
+
+#[tokio::test]
+async fn nethernet_with_signaling_loopback_udp_reaches_the_outgoing_address_and_replies_return() {
+    let machine = machine_ipv4();
+    for local_ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"] {
+        let tunnel_server = bind_origin(Ipv4Addr::LOCALHOST.into()).await;
+        let origin = bind_origin(machine.into()).await;
+        let (mut clients, _) = clients_for_tunnel(
+            Some("nethernet-with-signaling"),
+            local_ip,
+            origin.local_addr().unwrap().port(),
+            1,
+            move || Ok(machine),
+        )
+        .await;
+        let mut channel = UdpChannel::new(Packets::new(64))
+            .await
+            .expect("create udp channel");
+        channel
+            .update_session(UdpChannelDetails {
+                tunnel_addr: tunnel_server.local_addr().unwrap(),
+                token: Arc::new(b"test-session-token".to_vec()),
+            })
+            .await;
+        let (_, channel_addr, _) = recv_from_socket(&tunnel_server).await;
+        tunnel_server
+            .send_to(&UDP_CHANNEL_ESTABLISH_ID.to_be_bytes(), channel_addr)
+            .await
+            .expect("send establish ack");
+
+        let flow = test_flow();
+        send_tunneled_packet(&tunnel_server, channel_addr, flow, b"ice check").await;
+        let (recv_flow, packet) = timeout(TEST_TIMEOUT, channel.recv())
+            .await
+            .expect("recv tunneled packet");
+        clients
+            .handle_tunneled_packet(1_000, recv_flow, packet)
+            .await;
+
+        let (len, source, bytes) = recv_from_socket(&origin).await;
+        assert_eq!(&bytes[..len], b"ice check", "{local_ip}");
+        assert!(!source.ip().is_loopback(), "source was {source}");
+
+        origin.send_to(b"ice reply", source).await.expect("reply");
+        let reply = timeout(TEST_TIMEOUT, clients.recv_origin_packet())
+            .await
+            .expect("recv origin reply");
+        let (reply_flow, reply) = clients
+            .dispatch_origin_packet(2_000, reply)
+            .await
+            .expect("dispatch origin reply");
+        channel.send(reply_flow, reply).await;
+        let (flow_back, payload, _) = recv_tunneled_packet(&tunnel_server).await;
+        assert_eq!(flow_back, flow.flip());
+        assert_eq!(payload, b"ice reply");
+    }
+}
+
+#[tokio::test]
+async fn nethernet_with_signaling_ipv6_clients_reach_the_outgoing_ipv4_address() {
+    let machine = machine_ipv4();
+    let origin = bind_origin(machine.into()).await;
+    let (mut clients, _) = clients_for_tunnel(
+        Some("nethernet-with-signaling"),
+        "127.0.0.1",
+        origin.local_addr().unwrap().port(),
+        1,
+        move || Ok(machine),
+    )
+    .await;
+    let flow = UdpFlow::V6 {
+        src: ("2001:db8::10".parse().unwrap(), 41_000),
+        dst: ("2001:db8::7".parse().unwrap(), 19_132),
+        extension: test_flow().extension().copied(),
+    };
+
+    handle_payload(&mut clients, flow, b"from ipv6").await;
+
+    let (len, source, bytes) = recv_from_socket(&origin).await;
+    assert_eq!(&bytes[..len], b"from ipv6");
+    origin.send_to(b"reply", source).await.expect("reply");
+    let reply = timeout(TEST_TIMEOUT, clients.recv_origin_packet())
+        .await
+        .expect("recv origin reply");
+    let (reply_flow, _) = clients
+        .dispatch_origin_packet(2_000, reply)
+        .await
+        .expect("dispatch origin reply");
+    assert_eq!(reply_flow, flow.flip());
+}
+
+#[tokio::test]
+async fn nethernet_with_signaling_keeps_the_port_offset_at_the_outgoing_address() {
+    let machine = machine_ipv4();
+    let origin = bind_origin(machine.into()).await;
+    let (mut clients, _) = clients_for_tunnel(
+        Some("nethernet-with-signaling"),
+        "127.0.0.1",
+        origin.local_addr().unwrap().port() - 1,
+        2,
+        move || Ok(machine),
+    )
+    .await;
+    let mut flow = test_flow();
+    if let UdpFlow::V4 {
+        extension: Some(extension),
+        ..
+    } = &mut flow
+    {
+        extension.port_offset = 1;
+    }
+
+    handle_payload(&mut clients, flow, b"second port").await;
+
+    let (len, _, bytes) = recv_from_socket(&origin).await;
+    assert_eq!(&bytes[..len], b"second port");
+}
+
+#[tokio::test]
+async fn nethernet_with_signaling_non_loopback_target_is_used_as_configured() {
+    let machine = machine_ipv4();
+    let origin = bind_origin(machine.into()).await;
+    let (mut clients, _) = clients_for_tunnel(
+        Some("nethernet-with-signaling"),
+        &machine.to_string(),
+        origin.local_addr().unwrap().port(),
+        1,
+        || panic!("a configured address must not be replaced"),
+    )
+    .await;
+
+    handle_payload(&mut clients, test_flow(), b"configured").await;
+
+    let (len, _, bytes) = recv_from_socket(&origin).await;
+    assert_eq!(&bytes[..len], b"configured");
+}
+
+#[tokio::test]
+async fn nethernet_and_ordinary_udp_loopback_targets_are_still_sent_to_loopback() {
+    for tunnel_type in [Some("nethernet"), Some("minecraft-bedrock"), None] {
+        let origin = bind_origin(Ipv4Addr::LOCALHOST.into()).await;
+        let (mut clients, _) = clients_for_tunnel(
+            tunnel_type,
+            "127.0.0.1",
+            origin.local_addr().unwrap().port(),
+            1,
+            || panic!("other tunnel types must not be redirected"),
+        )
+        .await;
+
+        handle_payload(&mut clients, test_flow(), b"loopback").await;
+
+        let (len, source, bytes) = recv_from_socket(&origin).await;
+        assert_eq!(&bytes[..len], b"loopback", "{tunnel_type:?}");
+        assert!(source.ip().is_loopback());
+    }
+}
+
+#[tokio::test]
+async fn nethernet_with_signaling_without_outgoing_ipv4_drops_and_counts_until_a_packet_finds_one()
+{
+    let _guard = NO_ADDRESS_TESTS.lock().await;
+    let machine = machine_ipv4();
+    let origin = bind_origin(machine.into()).await;
+    let port = origin.local_addr().unwrap().port();
+    let loopback = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .expect("bind the same port on loopback");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (mut clients, stats) = clients_for_tunnel(
+        Some("nethernet-with-signaling"),
+        "127.0.0.1",
+        port,
+        1,
+        move || match calls.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => Err(std::io::ErrorKind::NetworkUnreachable.into()),
+            _ => Ok(machine),
+        },
+    )
+    .await;
+
+    let before = no_outgoing_ipv4_count();
+    handle_payload(&mut clients, test_flow(), b"dropped 1").await;
+    handle_payload(&mut clients, test_flow(), b"dropped 2").await;
+    assert_eq!(no_outgoing_ipv4_count() - before, 2);
+    assert_eq!(stats.active_udp(), 0);
+    assert_nothing_received(&loopback).await;
+
+    handle_payload(&mut clients, test_flow(), b"retried").await;
+    let (len, _, bytes) = recv_from_socket(&origin).await;
+    assert_eq!(&bytes[..len], b"retried");
+    assert_eq!(no_outgoing_ipv4_count() - before, 2);
+}
+
+#[tokio::test]
+async fn nethernet_with_signaling_rejects_a_loopback_or_unspecified_outgoing_address() {
+    let _guard = NO_ADDRESS_TESTS.lock().await;
+    for bad in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+        let origin = bind_origin(Ipv4Addr::LOCALHOST.into()).await;
+        let (mut clients, stats) = clients_for_tunnel(
+            Some("nethernet-with-signaling"),
+            "127.0.0.1",
+            origin.local_addr().unwrap().port(),
+            1,
+            move || Ok(bad),
+        )
+        .await;
+
+        let before = no_outgoing_ipv4_count();
+        handle_payload(&mut clients, test_flow(), b"dropped").await;
+        assert_eq!(no_outgoing_ipv4_count() - before, 1, "{bad}");
+        assert_eq!(stats.active_udp(), 0);
+        assert_nothing_received(&origin).await;
+    }
+}
+
+#[tokio::test]
+async fn nethernet_with_signaling_logs_each_outage_once() {
+    let _guard = NO_ADDRESS_TESTS.lock().await;
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let machine = machine_ipv4();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (mut clients, _) = clients_for_tunnel(
+        Some("nethernet-with-signaling"),
+        "127.0.0.1",
+        // Nothing is listening: only the log matters.
+        bind_origin(machine.into())
+            .await
+            .local_addr()
+            .unwrap()
+            .port(),
+        1,
+        move || match calls.fetch_add(1, Ordering::Relaxed) {
+            3 => Ok(machine),
+            _ => Err(std::io::ErrorKind::NetworkUnreachable.into()),
+        },
+    )
+    .await;
+
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let lines = || {
+        String::from_utf8(log.0.lock().unwrap().clone())
+            .unwrap()
+            .matches("no outgoing IPv4 address")
+            .count()
+    };
+
+    for id in 0..3 {
+        handle_payload(
+            &mut clients,
+            flow_with_source(Ipv4Addr::LOCALHOST, id),
+            b"x",
+        )
+        .await;
+    }
+    assert_eq!(lines(), 1);
+    // The address comes back for one flow, then is lost again.
+    for id in 3..7 {
+        handle_payload(
+            &mut clients,
+            flow_with_source(Ipv4Addr::LOCALHOST, id),
+            b"x",
+        )
+        .await;
+    }
+    assert_eq!(lines(), 2);
 }
 
 fn test_flow() -> UdpFlow {
