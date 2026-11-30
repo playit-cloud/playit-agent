@@ -21,15 +21,15 @@ jobs:
         platform:
           - name: linux gui 64bit
             # The oldest supported Ubuntu keeps the glibc requirement low.
-            os: ubuntu-22.04
+            os: blacksmith-4vcpu-ubuntu-2404
             nfpm_arch: amd64
           - name: linux gui arm64
-            os: ubuntu-22.04-arm
+            os: blacksmith-4vcpu-ubuntu-2404-arm
             nfpm_arch: arm64
 
     runs-on: ${{ matrix.platform.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -67,7 +67,7 @@ jobs:
       matrix:
         platform:
           - name: linux 64bit
-            os: ubuntu-latest
+            os: blacksmith-4vcpu-ubuntu-2604
             arch: x86_64-unknown-linux-musl
             artifact: playit-linux-amd64
             artifact_cli: playit-cli-linux-amd64
@@ -75,7 +75,7 @@ jobs:
             gui: true
 
           - name: linux arm64
-            os: ubuntu-latest
+            os: blacksmith-4vcpu-ubuntu-2604
             arch: aarch64-unknown-linux-musl
             artifact: playit-linux-aarch64
             artifact_cli: playit-cli-linux-aarch64
@@ -83,7 +83,7 @@ jobs:
             gui: true
 
           - name: linux arm7
-            os: ubuntu-latest
+            os: blacksmith-4vcpu-ubuntu-2604
             arch: armv7-unknown-linux-gnueabihf
             artifact: playit-linux-armv7
             artifact_cli: playit-cli-linux-armv7
@@ -91,7 +91,7 @@ jobs:
             gui: false
 
           - name: linux 32bit
-            os: ubuntu-latest
+            os: blacksmith-4vcpu-ubuntu-2604
             arch: i686-unknown-linux-gnu
             artifact: playit-linux-i686
             artifact_cli: playit-cli-linux-i686
@@ -100,7 +100,7 @@ jobs:
 
     runs-on: ${{ matrix.platform.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - name: build release
         uses: actions-rs/cargo@v1
@@ -157,14 +157,14 @@ jobs:
       matrix:
         platform:
           - name: windows 32bit
-            os: windows-latest
+            os: blacksmith-4vcpu-windows-2025
             arch: i686-pc-windows-msvc
             artifact: playit-windows-x86
             artifact_daemon: playitd-windows-x86
             artifact_tray: playitd-tray-windows-x86
             artifact_gui: playit-gui-windows-x86
           - name: windows 64bit
-            os: windows-latest
+            os: blacksmith-4vcpu-windows-2025
             arch: x86_64-pc-windows-msvc
             artifact: playit-windows-x86_64
             artifact_daemon: playitd-windows-x86_64
@@ -251,7 +251,7 @@ jobs:
   # Builds the universal (Apple Silicon + Intel) .pkg and standalone tarball. No signing
   # identities are set, so package-macos.sh skips codesigning and notarization.
   build_macos:
-    runs-on: macos-latest
+    runs-on: blacksmith-6vcpu-macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -277,7 +277,7 @@ jobs:
           files: target/release-assets/*
 
   build_docker:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     needs: [build_linux]
     permissions:
       contents: read
@@ -288,7 +288,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: useblacksmith/checkout@v1
 
       # Install the cosign tool except on PR
       # https://github.com/sigstore/cosign-installer
