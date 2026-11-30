@@ -549,6 +549,19 @@ async fn clients_for_tunnel(
     port_count: u16,
     outgoing: impl Fn() -> std::io::Result<Ipv4Addr> + Send + Sync + 'static,
 ) -> (UdpClients, AgentStats) {
+    let fields = serde_json::json!([
+        {"name": "local_ip", "value": local_ip},
+        {"name": "local_port", "value": local_port.to_string()}
+    ]);
+    clients_for_tunnel_with_fields(tunnel_type, fields, port_count, outgoing).await
+}
+
+async fn clients_for_tunnel_with_fields(
+    tunnel_type: Option<&str>,
+    fields: serde_json::Value,
+    port_count: u16,
+    outgoing: impl Fn() -> std::io::Result<Ipv4Addr> + Send + Sync + 'static,
+) -> (UdpClients, AgentStats) {
     let tunnel = serde_json::from_value(serde_json::json!({
         "id": "00000000-0000-0000-0000-000000000000",
         "internal_id": 42,
@@ -558,10 +571,7 @@ async fn clients_for_tunnel(
         "port_count": port_count,
         "tunnel_type": tunnel_type,
         "tunnel_type_display": "test",
-        "agent_config": {"fields": [
-            {"name": "local_ip", "value": local_ip},
-            {"name": "local_port", "value": local_port.to_string()}
-        ]},
+        "agent_config": {"fields": fields},
         "disabled_reason": null
     }))
     .expect("tunnel config");
@@ -759,6 +769,28 @@ async fn nethernet_and_ordinary_udp_loopback_targets_are_still_sent_to_loopback(
         assert_eq!(&bytes[..len], b"loopback", "{tunnel_type:?}");
         assert!(source.ip().is_loopback());
     }
+}
+
+#[tokio::test]
+async fn nethernet_with_signaling_loopback_udp_stays_on_loopback_when_routing_is_turned_off() {
+    let origin = bind_origin(Ipv4Addr::LOCALHOST.into()).await;
+    let (mut clients, _) = clients_for_tunnel_with_fields(
+        Some("nethernet-with-signaling"),
+        serde_json::json!([
+            {"name": "local_ip", "value": "127.0.0.1"},
+            {"name": "local_port", "value": origin.local_addr().unwrap().port().to_string()},
+            {"name": "route_udp_to_outgoing_ip4", "value": "false"}
+        ]),
+        1,
+        || panic!("routing is turned off"),
+    )
+    .await;
+
+    handle_payload(&mut clients, test_flow(), b"loopback").await;
+
+    let (len, source, bytes) = recv_from_socket(&origin).await;
+    assert_eq!(&bytes[..len], b"loopback");
+    assert!(source.ip().is_loopback());
 }
 
 #[tokio::test]
