@@ -970,7 +970,8 @@ async fn broadcast_agent_state(
                                             Some((_, port)) => format!("{ip}:{port}"),
                                             None => format!("{ip} (no local port set)"),
                                         },
-                                        OriginTarget::Port { ip, port } => format!("{ip}:{port}"),
+                                        OriginTarget::Port { ip, port }
+                                        | OriginTarget::NethernetWithSignaling { ip, port, .. } => format!("{ip}:{port}"),
                                     };
 
                                     Some(TunnelState {

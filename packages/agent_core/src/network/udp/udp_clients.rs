@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
-    net::{SocketAddr, SocketAddrV4},
+    io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     num::NonZeroU32,
     sync::{
         Arc,
@@ -19,6 +20,7 @@ use tokio::{
 use crate::network::{
     lan_address::LanAddress,
     origin_lookup::{OriginLookup, OriginResource},
+    outgoing_ipv4::outgoing_ipv4,
     proxy_protocol::ProxyProtocolHeader,
 };
 use crate::stats::AgentStats;
@@ -42,7 +44,13 @@ pub struct UdpClients {
 
     new_client_limiter: DefaultDirectRateLimiter,
     stats: AgentStats,
+
+    outgoing_ipv4: OutgoingIpv4Lookup,
+    /* set while the lookup is failing, so an outage is logged once and not per packet */
+    outgoing_ipv4_failed: bool,
 }
+
+type OutgoingIpv4Lookup = Box<dyn Fn() -> io::Result<Ipv4Addr> + Send + Sync>;
 
 struct Client {
     id: u64,
@@ -118,7 +126,18 @@ impl UdpClients {
             rx: origin_rx,
             new_client_limiter: RateLimiter::direct(build_quota(&settings)),
             stats,
+            outgoing_ipv4: Box::new(outgoing_ipv4),
+            outgoing_ipv4_failed: false,
         }
+    }
+
+    /// Replaces how this machine's outgoing IPv4 address is found.
+    pub fn with_outgoing_ipv4_lookup(
+        mut self,
+        lookup: impl Fn() -> io::Result<Ipv4Addr> + Send + Sync + 'static,
+    ) -> Self {
+        self.outgoing_ipv4 = Box::new(lookup);
+        self
     }
 
     pub async fn clear_old(&mut self, now_ms: u64) {
@@ -245,11 +264,40 @@ impl UdpClients {
             udp_errors().new_client_ratelimit.inc();
             return;
         }
-        let Some(target_addr) = origin.resolve_local(extension.port_offset).await else {
+        let Some(mut target_addr) = origin.resolve_local(extension.port_offset).await else {
             return;
         };
+        if origin.udp_needs_outgoing_ipv4(target_addr) {
+            let Some(ip) = self.find_outgoing_ipv4(key.tunnel_id) else {
+                udp_errors().origin_no_outgoing_ipv4.inc();
+                return;
+            };
+            target_addr = SocketAddr::from((ip, target_addr.port()));
+        }
         self.create_client(now_ms, key, flow, extension, packet, &origin, target_addr)
             .await;
+    }
+
+    /// Asks for the address on every new flow, because it can change while the agent runs.
+    fn find_outgoing_ipv4(&mut self, tunnel_id: u64) -> Option<Ipv4Addr> {
+        let result = (self.outgoing_ipv4)();
+        if let Ok(ip) = result
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+        {
+            self.outgoing_ipv4_failed = false;
+            return Some(ip);
+        }
+
+        if !self.outgoing_ipv4_failed {
+            self.outgoing_ipv4_failed = true;
+            tracing::error!(
+                ?result,
+                tunnel_id,
+                "no outgoing IPv4 address for this machine; dropping new UDP flows to the local Bedrock server until there is one"
+            );
+        }
+        None
     }
 
     /// The client at this address, while its socket is still open.
@@ -408,5 +456,104 @@ impl UdpClients {
 
         // Update active UDP count for new client
         self.stats.set_udp(self.virtual_clients.len() as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{num::NonZeroU64, sync::Mutex};
+
+    use super::*;
+
+    fn flow(src_port: u16) -> UdpFlow {
+        UdpFlow::V4 {
+            src: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), src_port),
+            dst: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 19132),
+            frag: None,
+            extension: Some(UdpFlowExtension {
+                client_server_id: NonZeroU64::new(7).unwrap(),
+                tunnel_id: NonZeroU64::new(42).unwrap(),
+                port_offset: 0,
+            }),
+        }
+    }
+
+    fn packet(packets: &Packets) -> Packet {
+        let mut packet = packets.allocate().unwrap();
+        packet.set_len(1).unwrap();
+        packet
+    }
+
+    fn tunnel(local_port: u16) -> playit_api_client::api::AgentTunnelV1 {
+        serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000000",
+            "internal_id": 42,
+            "name": "test",
+            "display_address": "public.example:44079",
+            "port_type": "both",
+            "port_count": 1,
+            "tunnel_type": "nethernet-with-signaling",
+            "tunnel_type_display": "test",
+            "agent_config": {"fields": [
+                {"name": "local_ip", "value": "127.0.0.1"},
+                {"name": "local_port", "value": local_port.to_string()}
+            ]},
+            "disabled_reason": null
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn each_flow_keeps_the_outgoing_address_that_was_current_when_it_opened() {
+        let first = outgoing_ipv4().expect("this test needs a network interface with a route");
+        let origin = UdpSocket::bind((first, 0)).await.unwrap();
+        let port = origin.local_addr().unwrap().port();
+        // Stands in for the new address: an ordinary socket may not send to broadcast, so
+        // nothing leaves the machine.
+        let second = Ipv4Addr::BROADCAST;
+        let lookup = Arc::new(OriginLookup::default());
+        lookup
+            .update(std::iter::once(
+                OriginResource::from_agent_tunnel(&tunnel(port)).unwrap(),
+            ))
+            .await;
+
+        let current = Arc::new(Mutex::new(first));
+        let packets = Packets::new(16);
+        let mut clients = UdpClients::new(
+            UdpSettings::default(),
+            lookup,
+            packets.clone(),
+            AgentStats::new(),
+        )
+        .with_outgoing_ipv4_lookup({
+            let current = current.clone();
+            move || Ok(*current.lock().unwrap())
+        });
+
+        clients
+            .handle_tunneled_packet(1_000, flow(1), packet(&packets))
+            .await;
+        *current.lock().unwrap() = second;
+        clients
+            .handle_tunneled_packet(2_000, flow(2), packet(&packets))
+            .await;
+        clients
+            .handle_tunneled_packet(3_000, flow(1), packet(&packets))
+            .await;
+
+        let mut targets: Vec<_> = clients
+            .virtual_clients
+            .iter()
+            .map(|(_, client)| (client.key.source_addr.port(), client.target_addr))
+            .collect();
+        targets.sort();
+        assert_eq!(
+            targets,
+            [
+                (1, SocketAddr::from((first, port))),
+                (2, SocketAddr::from((second, port))),
+            ]
+        );
     }
 }

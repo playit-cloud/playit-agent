@@ -18,6 +18,9 @@ use crate::tls::proxy::Upstream;
 /// Let's Encrypt certificate.
 pub const TLS_TERMINATION_LETS_ENCRYPT: &str = "letsencrypt";
 
+/// Field that turns the UDP redirect of `nethernet-with-signaling` tunnels on or off.
+pub const ROUTE_UDP_TO_OUTGOING_IP4: &str = "route_udp_to_outgoing_ip4";
+
 #[derive(Default)]
 pub struct OriginLookup {
     map: RwLock<HashMap<Key, OriginResource>>,
@@ -207,6 +210,14 @@ pub enum OriginTarget {
         ip: OriginIp,
         port: u16,
     },
+    /// Bedrock Dedicated Server with HTTP signaling on TCP and WebRTC on UDP of one port.
+    /// It accepts the TCP on loopback but never opens its UDP socket there.
+    NethernetWithSignaling {
+        ip: OriginIp,
+        port: u16,
+        /// Send UDP for a loopback `ip` to the outgoing IPv4 address instead.
+        route_udp_to_outgoing_ip4: bool,
+    },
 }
 
 impl OriginTarget {
@@ -324,9 +335,18 @@ impl OriginResource {
                             .and_then(|p| u16::from_str(p).ok())
                     })?;
 
-                OriginTarget::Port {
-                    ip: Self::parse_origin_ip(tunn),
-                    port: local_port,
+                let ip = Self::parse_origin_ip(tunn);
+                let port = local_port;
+                if tunnel_type == Some(TunnelType::NethernetWithSignaling) {
+                    OriginTarget::NethernetWithSignaling {
+                        ip,
+                        port,
+                        // On unless turned off: tunnels saved before the field existed lack it.
+                        route_udp_to_outgoing_ip4: !field(ROUTE_UDP_TO_OUTGOING_IP4)
+                            .is_some_and(|v| v.eq_ignore_ascii_case("false")),
+                    }
+                } else {
+                    OriginTarget::Port { ip, port }
                 }
             }
         };
@@ -343,6 +363,17 @@ impl OriginResource {
             port_count: tunn.port_count,
             proxy_protocol,
         })
+    }
+
+    /// Whether UDP for `resolved` has to go to this machine's outgoing IPv4 address instead.
+    pub fn udp_needs_outgoing_ipv4(&self, resolved: SocketAddr) -> bool {
+        matches!(
+            self.target,
+            OriginTarget::NethernetWithSignaling {
+                route_udp_to_outgoing_ip4: true,
+                ..
+            }
+        ) && resolved.ip().to_canonical().is_loopback()
     }
 
     pub async fn resolve_local(&self, port_offset: u16) -> Option<SocketAddr> {
@@ -364,7 +395,8 @@ impl OriginResource {
                     Upstream::Http(addr) | Upstream::Https(addr) => Some(addr),
                 }
             }
-            OriginTarget::Port { ip, port } => {
+            OriginTarget::Port { ip, port }
+            | OriginTarget::NethernetWithSignaling { ip, port, .. } => {
                 if self.port_count == 0 {
                     return ip.resolve(*port).await;
                 }
@@ -476,6 +508,112 @@ mod tests {
                 "127.0.0.1:19132".parse().unwrap()
             );
             assert!(resource.resolve_local(1).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn nethernet_with_signaling_tcp_to_loopback_still_resolves_to_loopback() {
+        let lookup = OriginLookup::default();
+        for local_ip in ["127.0.0.1", "::1", "localhost"] {
+            let tunnel = build_tunnel(
+                Some("nethernet-with-signaling"),
+                local_ip,
+                Some("19132"),
+                PortType::Both,
+                1,
+            );
+            lookup
+                .update(std::iter::once(
+                    OriginResource::from_agent_tunnel(&tunnel).unwrap(),
+                ))
+                .await;
+            let tcp = lookup.lookup(tunnel.internal_id, true).await.unwrap();
+            let resolved = tcp.resolve_local(0).await.unwrap();
+            assert!(resolved.ip().is_loopback(), "{local_ip} became {resolved}");
+            assert_eq!(resolved.port(), 19132);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_nethernet_with_signaling_loopback_udp_needs_the_outgoing_address() {
+        for (kind, local_ip, expected) in [
+            (Some("nethernet-with-signaling"), "127.0.0.1", true),
+            (Some("nethernet-with-signaling"), "127.8.9.10", true),
+            (Some("nethernet-with-signaling"), "::1", true),
+            (Some("nethernet-with-signaling"), "::ffff:127.0.0.1", true),
+            (Some("nethernet-with-signaling"), "localhost", true),
+            (Some("nethernet-with-signaling"), "192.0.2.5", false),
+            (Some("nethernet-with-signaling"), "2001:db8::5", false),
+            (Some("nethernet"), "127.0.0.1", false),
+            (Some("minecraft-bedrock"), "127.0.0.1", false),
+            (None, "127.0.0.1", false),
+        ] {
+            let tunnel = build_tunnel(kind, local_ip, Some("19132"), PortType::Both, 1);
+            let resource = OriginResource::from_agent_tunnel(&tunnel).unwrap();
+            let resolved = resource.resolve_local(0).await.unwrap();
+            assert_eq!(
+                resource.udp_needs_outgoing_ipv4(resolved),
+                expected,
+                "{kind:?} to {local_ip}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn route_udp_to_outgoing_ip4_is_on_unless_the_field_is_false() {
+        for (value, expected) in [
+            (None, true),
+            (Some("true"), true),
+            (Some("TRUE"), true),
+            (Some(""), true),
+            (Some("false"), false),
+            (Some("False"), false),
+            (Some(" false "), false),
+        ] {
+            let mut tunnel = build_tunnel(
+                Some("nethernet-with-signaling"),
+                "127.0.0.1",
+                Some("19132"),
+                PortType::Both,
+                1,
+            );
+            tunnel
+                .agent_config
+                .fields
+                .extend(value.map(|value| AgentTunnelAttr {
+                    name: "route_udp_to_outgoing_ip4".to_owned(),
+                    value: value.to_owned(),
+                }));
+            let resource = OriginResource::from_agent_tunnel(&tunnel).unwrap();
+            let resolved = resource.resolve_local(0).await.unwrap();
+            assert_eq!(
+                resource.udp_needs_outgoing_ipv4(resolved),
+                expected,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_schema_offers_route_udp_to_outgoing_ip4_on_by_default() {
+        let release: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../agent-schema-release.json")).unwrap();
+        let schema = &release["schema"];
+        let fields = &schema["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["tunnel_type"]["details"] == "nethernet-with-signaling")
+            .expect("schema for the tunnel type")["schema"]["fields"];
+
+        let field = &fields[ROUTE_UDP_TO_OUTGOING_IP4];
+        assert_eq!(field["value_type"], "Boolean");
+        assert_eq!(field["default_value"], "true");
+        assert_eq!(field["allow_null"], false);
+
+        // Tunnels saved under the default schema must stay valid under this one.
+        for (name, default) in schema["default_schema"]["fields"].as_object().unwrap() {
+            assert_eq!(&fields[name], default, "{name}");
         }
     }
 
