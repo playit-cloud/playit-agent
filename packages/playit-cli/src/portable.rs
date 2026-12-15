@@ -51,6 +51,7 @@ impl PortableDaemon {
         let options = DaemonOptions {
             secret: None,
             secret_path: Some(playitd::windows_portable_secret_path()),
+            ipc: playitd::IpcMode::Socket,
             socket_path: Some(socket_path.clone()),
             log_path: Some(playitd::windows_portable_log_path()),
             cert_dir: None,

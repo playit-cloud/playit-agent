@@ -13,8 +13,8 @@ pub mod unix_account;
 pub mod windows;
 
 pub use daemon::{
-    DEFAULT_VARIANT_ID, DaemonOptions, VersionDetails, VersionOverrideFile, load_version_overrides,
-    run_daemon,
+    DEFAULT_VARIANT_ID, DaemonOptions, IpcMode, VersionDetails, VersionOverrideFile,
+    load_version_overrides, run_daemon,
 };
 pub use paths::default_secret_path;
 

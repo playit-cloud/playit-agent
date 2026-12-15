@@ -136,6 +136,20 @@ docker build --target test .
 ./docker/test.sh playit-agent:docker-test
 ```
 
+## Running playitd from another program
+
+A program that starts `playitd` as a child process can control it over the child's stdin and stdout instead of a socket:
+
+```sh
+playitd --ipc stdio --secret-path /path/to/playit.toml --log-path /path/to/playitd.log
+```
+
+- No socket or named pipe is created, so only the parent can connect.
+- stdin and stdout carry the same newline-delimited JSON as the socket: a hello, then requests and responses, and events after `subscribe`. stdout carries nothing else. Logs go to `--log-path`, or to stderr without it.
+- Closing stdin stops the daemon, the same as a `stop` request.
+- If the parent reads too slowly, the daemon drops the oldest events it has not sent yet. Responses are not dropped.
+- `--ipc stdio` cannot be combined with `--socket-path`.
+
 ## HTTPS tunnels with TLS termination
 
 Set "TLS Termination" to `letsencrypt` on an HTTPS tunnel to have playit serve HTTPS for you.

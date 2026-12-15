@@ -12,9 +12,10 @@ use playit_agent_core::utils::now_milli;
 use playit_api_client::PlayitApi;
 use playit_ipc::endpoint::IpcEndpoint;
 use playit_ipc::ipc::{
-    EventEnvelope, HelloEnvelope, IPC_VERSION, IncomingRequestEnvelope, IpcError, IpcFrameWriter,
-    ResponseEnvelope, ServerEnvelope, ServiceRequest, ServiceRequestOrUnknown, ServiceResponse,
-    framed_parts, get_default_socket_path, is_known_request_type, protocol_info, try_connect,
+    EventEnvelope, HelloEnvelope, IPC_VERSION, IncomingRequestEnvelope, IpcError, IpcFrameReader,
+    IpcFrameWriter, ResponseEnvelope, ServerEnvelope, ServiceRequest, ServiceRequestOrUnknown,
+    ServiceResponse, framed_parts, get_default_socket_path, is_known_request_type, protocol_info,
+    try_connect,
 };
 use playit_ipc::model::{
     AccountLoginUrlResponse, AgentLifecycle, CommandResponse, ConnectionStats, SecretPathResponse,
@@ -22,6 +23,7 @@ use playit_ipc::model::{
     SubscriptionSnapshot,
 };
 use serde_json::json;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -100,29 +102,9 @@ impl IpcServer {
         secret_provision_error: ServiceError,
         secret_reset_error: ServiceError,
     ) -> Result<Self, IpcError> {
-        let socket_path = socket_path.unwrap_or_else(|| get_default_socket_path().to_string());
-        let endpoint = IpcEndpoint::parse(socket_path.clone());
-
-        if try_connect(&endpoint).await.is_ok() {
-            return Err(IpcError::AlreadyRunning);
-        }
-
-        if !endpoint.is_windows_named_pipe() {
-            if let Some(parent) = endpoint
-                .filesystem_path()
-                .and_then(Path::parent)
-                .filter(|parent| !parent.as_os_str().is_empty())
-            {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Some(path) = endpoint.filesystem_path() {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-
         Ok(Self {
             event_tx,
-            socket_path,
+            socket_path: socket_path.unwrap_or_else(|| get_default_socket_path().to_string()),
             start_time: now_milli(),
             cancel_token,
             state_cache: Arc::new(StateCache::default()),
@@ -154,6 +136,25 @@ impl IpcServer {
     }
 
     pub async fn bind_listener(&self) -> Result<Listener, IpcError> {
+        let endpoint = IpcEndpoint::parse(self.socket_path.clone());
+
+        if try_connect(&endpoint).await.is_ok() {
+            return Err(IpcError::AlreadyRunning);
+        }
+
+        if !endpoint.is_windows_named_pipe() {
+            if let Some(parent) = endpoint
+                .filesystem_path()
+                .and_then(Path::parent)
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Some(path) = endpoint.filesystem_path() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
         let listener = self.create_listener()?;
 
         #[cfg(target_os = "linux")]
@@ -196,6 +197,25 @@ impl IpcServer {
         Ok(())
     }
 
+    /// Serves one client over the given pipes, normally the parent process's ends of stdin
+    /// and stdout. When the client goes away the daemon shuts down, as on a stop request.
+    pub async fn run_stdio<R, W>(&self, stdin: R, stdout: W) -> Result<(), IpcError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let (reader, writer) = framed_parts(stdin, stdout);
+        let result = self.serve_connection(reader, writer).await;
+        if !self.cancel_token.is_cancelled() {
+            tracing::info!("IPC stdio closed, initiating shutdown");
+            self.cancel_token.cancel();
+        }
+        match result {
+            Err(error) if error.is_connection_closed() => Ok(()),
+            other => other,
+        }
+    }
+
     fn create_listener(&self) -> Result<Listener, IpcError> {
         let endpoint = IpcEndpoint::parse(self.socket_path.clone());
         match endpoint {
@@ -234,16 +254,29 @@ impl IpcServer {
         #[cfg(target_os = "linux")]
         let denial = crate::linux::peer_access_denial(&stream, &self.socket_path).await;
         let (reader, writer) = stream.split();
-        let (mut reader, mut writer) = framed_parts(reader, writer);
+        let (reader, writer) = framed_parts(reader, writer);
 
         #[cfg(target_os = "linux")]
         if let Some(message) = denial {
+            let mut writer = writer;
             // Sent in place of the hello, so the client learns why before it sends anything.
             let error = protocol_error(ServiceErrorCode::AccessDenied, message, false);
             return self
                 .send_response(&mut writer, 0, ServiceResponse::Error(error))
                 .await;
         }
+        self.serve_connection(reader, writer).await
+    }
+
+    async fn serve_connection<R, W>(
+        &self,
+        mut reader: IpcFrameReader<R>,
+        mut writer: IpcFrameWriter<W>,
+    ) -> Result<(), IpcError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         let mut event_rx = self.event_tx.subscribe();
         let mut subscribed = false;
 
@@ -639,9 +672,9 @@ mod tests {
     use playit_ipc::endpoint::IpcEndpoint;
     use playit_ipc::ipc::{
         IPC_VERSION, IpcClient, IpcError, RequestEnvelope, ServerEnvelope, ServiceRequest,
-        ServiceResponse,
+        ServiceResponse, framed_parts,
     };
-    use playit_ipc::model::{AgentLifecycle, ServiceErrorCode};
+    use playit_ipc::model::{AgentLifecycle, ServiceErrorCode, ServiceUpdate};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
@@ -678,11 +711,22 @@ mod tests {
     ) {
         let socket_path = test_socket_path(name);
         let cancel_token = CancellationToken::new();
+        let server = new_test_server(Some(socket_path.clone()), cancel_token.clone()).await;
+        let listener = server.bind_listener().await.unwrap();
+        let handle = tokio::spawn(server.clone().run(listener));
+
+        (server, cancel_token, handle, socket_path)
+    }
+
+    async fn new_test_server(
+        socket_path: Option<String>,
+        cancel_token: CancellationToken,
+    ) -> Arc<IpcServer> {
         let (event_tx, _) = broadcast::channel(8);
-        let server = Arc::new(
+        Arc::new(
             IpcServer::new_with_sender(
-                Some(socket_path.clone()),
-                cancel_token.clone(),
+                socket_path,
+                cancel_token,
                 event_tx,
                 None,
                 None,
@@ -700,11 +744,7 @@ mod tests {
             )
             .await
             .unwrap(),
-        );
-        let listener = server.bind_listener().await.unwrap();
-        let handle = tokio::spawn(server.clone().run(listener));
-
-        (server, cancel_token, handle, socket_path)
+        )
     }
 
     async fn shutdown_server(
@@ -753,6 +793,68 @@ mod tests {
         .await;
         shutdown_server(cancel_token, handle).await;
         assert_eq!(closed, Ok(true), "shutdown left an IPC client connected");
+    }
+
+    #[tokio::test]
+    async fn stdio_serves_the_socket_protocol_and_stdin_eof_shuts_down() {
+        let cancel_token = CancellationToken::new();
+        let server = new_test_server(None, cancel_token.clone()).await;
+        let (parent_stdin, daemon_stdin) = tokio::io::duplex(4096);
+        let (daemon_stdout, parent_stdout) = tokio::io::duplex(4096);
+        let handle = tokio::spawn({
+            let server = server.clone();
+            async move { server.run_stdio(daemon_stdin, daemon_stdout).await }
+        });
+        let (mut reader, mut writer) = framed_parts(parent_stdout, parent_stdin);
+
+        // Hello comes first, unprompted.
+        let hello = reader.read_json::<ServerEnvelope>().await.unwrap();
+        assert!(matches!(hello, ServerEnvelope::Hello(_)));
+
+        // Subscribe answers with the current snapshot.
+        writer
+            .write_json(&RequestEnvelope {
+                ipc_version: IPC_VERSION,
+                request_id: 7,
+                request: ServiceRequest::Subscribe,
+            })
+            .await
+            .unwrap();
+        match reader.read_json::<ServerEnvelope>().await.unwrap() {
+            ServerEnvelope::Response(response) => {
+                assert_eq!(response.request_id, 7);
+                let ServiceResponse::Subscribe(subscribe) = response.response else {
+                    panic!("expected subscribe response, got {:?}", response.response);
+                };
+                assert!(matches!(
+                    subscribe.snapshot.lifecycle,
+                    AgentLifecycle::Starting
+                ));
+            }
+            other => panic!("expected response frame, got {other:?}"),
+        }
+
+        // A later state change is pushed as an event.
+        server
+            .event_sender()
+            .send(ServiceUpdate::Lifecycle(AgentLifecycle::WaitingForSecret))
+            .unwrap();
+        match reader.read_json::<ServerEnvelope>().await.unwrap() {
+            ServerEnvelope::Event(event) => assert!(matches!(
+                event.event,
+                ServiceUpdate::Lifecycle(AgentLifecycle::WaitingForSecret)
+            )),
+            other => panic!("expected event frame, got {other:?}"),
+        }
+
+        // The parent closing stdin shuts the daemon down cleanly.
+        drop(writer);
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("stdio connection did not end after stdin closed")
+            .unwrap();
+        assert!(result.is_ok(), "stdin EOF reported an error: {result:?}");
+        assert!(cancel_token.is_cancelled(), "stdin EOF did not shut down");
     }
 
     #[tokio::test]

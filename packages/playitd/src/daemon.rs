@@ -51,10 +51,21 @@ const LOG_MAX_TOTAL_FILES: usize = 3;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 const LOG_MAX_ROTATED_FILES: usize = LOG_MAX_TOTAL_FILES - 1;
 
+/// How local clients reach the daemon's IPC protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum IpcMode {
+    /// A unix socket or Windows named pipe that any permitted local client can connect to.
+    Socket,
+    /// One client, the parent process, over stdin and stdout. The daemon stops when stdin closes.
+    Stdio,
+}
+
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
     pub secret: Option<String>,
     pub secret_path: Option<PathBuf>,
+    pub ipc: IpcMode,
+    /// Ignored when `ipc` is `IpcMode::Stdio`.
     pub socket_path: Option<String>,
     pub log_path: Option<PathBuf>,
     /// Where TLS certificates for HTTPS tunnels are stored. Defaults to `certs` beside the
@@ -71,6 +82,7 @@ impl Default for DaemonOptions {
         Self {
             secret: None,
             secret_path: Some(crate::paths::default_secret_path()),
+            ipc: IpcMode::Socket,
             socket_path: None,
             log_path: None,
             cert_dir: None,
@@ -382,10 +394,13 @@ async fn initialize_runtime(
         secret_path: secret_source
             .secret_path()
             .map(|path| path.display().to_string()),
-        socket_path: options
-            .socket_path
-            .clone()
-            .unwrap_or_else(|| get_default_socket_path().to_string()),
+        socket_path: match options.ipc {
+            IpcMode::Socket => options
+                .socket_path
+                .clone()
+                .unwrap_or_else(|| get_default_socket_path().to_string()),
+            IpcMode::Stdio => "stdio".to_string(),
+        },
         version: version_string.clone(),
         start_time,
     };
@@ -441,16 +456,26 @@ async fn initialize_runtime(
         .map_err(DaemonError::Ipc)?,
     );
 
-    let listener = ipc_server.bind_listener().await.map_err(DaemonError::Ipc)?;
     let state_cache = ipc_server.state_cache();
     let event_tx = ipc_server.event_sender();
-    let ipc_handle = {
-        let server = ipc_server.clone();
-        tokio::spawn(async move {
-            if let Err(e) = server.run(listener).await {
-                tracing::error!("IPC server error: {e}");
+    let server = ipc_server.clone();
+    let ipc_handle = match options.ipc {
+        IpcMode::Socket => {
+            let listener = ipc_server.bind_listener().await.map_err(DaemonError::Ipc)?;
+            tokio::spawn(async move {
+                if let Err(e) = server.run(listener).await {
+                    tracing::error!("IPC server error: {e}");
+                }
+            })
+        }
+        IpcMode::Stdio => tokio::spawn(async move {
+            if let Err(e) = server
+                .run_stdio(tokio::io::stdin(), tokio::io::stdout())
+                .await
+            {
+                tracing::error!("IPC stdio error: {e}");
             }
-        })
+        }),
     };
 
     Ok(DaemonRuntime {
