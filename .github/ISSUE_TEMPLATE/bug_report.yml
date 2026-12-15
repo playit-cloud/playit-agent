@@ -1,0 +1,73 @@
+name: Bug report (agent program)
+description: Report a bug in the playit agent program (CLI, service, tray, or window).
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form is only for bugs in the playit agent program.
+
+        For tunnels being down, connection problems, blocked domains, or account and billing questions, email **support@playit.gg**. Issues about the playit service will be closed.
+  - type: input
+    id: version
+    attributes:
+      label: Agent version
+      description: Run `playit version`, or check the version shown in the playit window.
+      placeholder: "2.0.3"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "Windows 11, macOS 15, Ubuntu 24.04, ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: How is the agent installed?
+      options:
+        - Windows installer (.msi)
+        - winget
+        - macOS installer (.pkg)
+        - Linux package (apt / .deb)
+        - Linux package (other)
+        - Docker
+        - Standalone binary
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Optional. Remove your secret key and any claim codes before pasting.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: This is a bug in the agent program, not a problem with the playit service or my account.
+          required: true
