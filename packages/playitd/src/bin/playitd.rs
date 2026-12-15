@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
-use playitd::{DaemonOptions, VersionDetails, default_secret_path, load_version_overrides};
+use clap::{CommandFactory, Parser};
+use playitd::{
+    DaemonOptions, IpcMode, VersionDetails, default_secret_path, load_version_overrides,
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -16,6 +18,10 @@ struct Cli {
     /// Path to the daemon secret file
     #[arg(long, conflicts_with = "secret")]
     secret_path: Option<PathBuf>,
+
+    /// How clients connect to the daemon
+    #[arg(long, value_enum, default_value_t = IpcMode::Socket)]
+    ipc: IpcMode,
 
     /// Override the IPC socket or named pipe path
     #[arg(long)]
@@ -44,8 +50,36 @@ struct Cli {
     windows_service: bool,
 }
 
+impl Cli {
+    /// Parses the arguments and rejects option combinations clap cannot express.
+    fn try_parse_args<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let cli = Self::try_parse_from(args)?;
+        if cli.ipc == IpcMode::Stdio {
+            if cli.socket_path.is_some() {
+                return Err(Self::stdio_conflict("--socket-path"));
+            }
+            #[cfg(target_os = "windows")]
+            if cli.windows_service {
+                return Err(Self::stdio_conflict("--windows-service"));
+            }
+        }
+        Ok(cli)
+    }
+
+    fn stdio_conflict(flag: &str) -> clap::Error {
+        Self::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            format!("--ipc stdio cannot be used with {flag}"),
+        )
+    }
+}
+
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse_args(std::env::args_os()).unwrap_or_else(|error| error.exit());
 
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
@@ -85,6 +119,7 @@ fn main() -> std::process::ExitCode {
         } else {
             Some(cli.secret_path.unwrap_or_else(default_secret_path))
         },
+        ipc: cli.ipc,
         socket_path: cli.socket_path,
         log_path: cli.log_path,
         cert_dir: cli.cert_dir,
@@ -140,4 +175,21 @@ async fn resolve_version(cli: &Cli) -> Result<VersionDetails, String> {
         version.apply_overrides(load_version_overrides(path).await?);
     }
     Ok(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn stdio_ipc_refuses_a_socket_path() {
+        let error = Cli::try_parse_args(["playitd", "--ipc", "stdio", "--socket-path", "x.sock"])
+            .err()
+            .expect("--ipc stdio with --socket-path was accepted");
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+
+        assert!(Cli::try_parse_args(["playitd", "--socket-path", "x.sock"]).is_ok());
+        assert!(Cli::try_parse_args(["playitd", "--ipc", "stdio"]).is_ok());
+    }
 }
