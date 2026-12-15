@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: playit service problems, account or billing
+    url: https://playit.gg/support/
+    about: "Tunnels down or unreachable, connection or IP problems, blocked domains, account, login, billing, or premium questions: email support@playit.gg. These are not agent bugs."
+  - name: General help and setup questions
+    url: https://playit.gg/support/
+    about: "Help setting up a tunnel or getting your game or server reachable: see the support pages or email support@playit.gg."
+  - name: playit Discord community
+    url: https://discord.gg/AXAbujx
+    about: Ask the playit community for help.
