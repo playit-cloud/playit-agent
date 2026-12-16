@@ -20,7 +20,8 @@ hex = { workspace = true }
 
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
-gpui = "0.2.2"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 
 playit-ipc = { path = "../playit-ipc", version = "2.1.1" }
 playitd = { path = "../playitd", version = "2.1.1" }
@@ -29,10 +30,13 @@ playit-api-client = { path = "../api_client", version = "0.2.0" }
 # Compile the Metal shaders when the app starts, so building needs only the Command Line
 # Tools rather than full Xcode.
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dirs = { workspace = true }
+# Load fontconfig when the app starts rather than linking it, so building needs no fontconfig
+# headers and the packages need no fontconfig dependency.
+zed-font-kit = { version = "0.3.0", default-features = false, features = ["source-fontconfig-dlopen"] }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.59.0", features = [

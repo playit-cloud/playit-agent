@@ -376,7 +376,7 @@ impl PlayitWindow {
         };
         let viewport = self.content_scroll.bounds();
         let offset = self.content_scroll.offset();
-        let max = self.content_scroll.max_offset().height;
+        let max = self.content_scroll.max_offset().y;
         let target = (offset.y - (row.top() - viewport.top() - px(8.))).clamp(-max, px(0.));
         self.content_scroll.set_offset(point(offset.x, target));
         cx.notify();
@@ -1240,7 +1240,7 @@ impl PlayitWindow {
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(self.log_scroll.clone());
+        .track_scroll(&self.log_scroll);
         // A filling list takes its height from the panel, so its rows don't stretch the page.
         let list = if fill {
             list.flex_1().h_0()
@@ -1693,7 +1693,7 @@ impl Render for PlayitWindow {
 
         // The content scrolls only when the window is too short for it. A scrollbar and a
         // fade at the bottom edge show that more is below.
-        let max_scroll = self.content_scroll.max_offset().height;
+        let max_scroll = self.content_scroll.max_offset().y;
         let scrolled = -self.content_scroll.offset().y;
         let more_below = max_scroll > px(1.) && scrolled < max_scroll - px(1.);
         let viewport_height = self.content_scroll.bounds().size.height;
