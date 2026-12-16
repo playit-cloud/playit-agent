@@ -8,11 +8,10 @@ repository = "https://github.com/playit-cloud/playit-agent"
 
 [dependencies]
 tokio = { workspace = true }
-kanal = "0.1.1"
-playitd = { path = "../playitd", version = "2.1.1" }
 playit-ipc = { path = "../playit-ipc", version = "2.1.1" }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+playitd = { path = "../playitd", version = "2.1.1" }
 image = { version = "0.25", default-features = false, features = ["ico"] }
 tray-icon = "0.22"
 
@@ -23,6 +22,7 @@ rfd = { version = "0.15", default-features = false }
 tao = "0.34"
 
 [target."cfg(windows)".dependencies]
+kanal = "0.1.1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_System_Com",

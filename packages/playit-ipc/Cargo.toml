@@ -16,6 +16,3 @@ dirs = { workspace = true }
 tracing = { workspace = true }
 
 interprocess = { version = "2.2", features = ["tokio"] }
-
-[target.'cfg(windows)'.dependencies]
-whoami = "1.5"
