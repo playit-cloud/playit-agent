@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context,
+    Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClickEvent, ClipboardItem, Context,
     CursorStyle, Decorations, Div, ElementId, FontWeight, HitboxBehavior, Hsla, ImageSource,
     MouseButton, Pixels, Point, ResizeEdge, Resource, ScrollHandle, ScrollStrategy, SharedString,
     Size, Stateful, Svg, Task, Tiling, Transformation, UniformListScrollHandle, Window,
@@ -1190,13 +1190,13 @@ impl PlayitWindow {
                     )),
                 )
                 .child(
-                    toggle("debug-logs", "Debug", self.show_debug_logs).on_click(cx.listener(
-                        |view, _, _, cx| {
+                    toggle("debug-logs", "Debug", self.show_debug_logs)
+                        .tooltip(tooltip("Show DEBUG and TRACE logs."))
+                        .on_click(cx.listener(|view, _, _, cx| {
                             view.show_debug_logs = !view.show_debug_logs;
                             view.scroll_logs_to_end();
                             cx.notify();
-                        },
-                    )),
+                        })),
                 )
                 .child(
                     button(
@@ -1565,24 +1565,22 @@ impl PlayitWindow {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let left: AnyElement = if matches!(screen, Screen::Running(_)) {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .min_w_0()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child("Closing this window keeps playit and your tunnels running."),
-                )
-                .into_any_element()
-        } else {
-            // The recovery screens have nothing to say about closing the window, so the
-            // footer offers help instead of sitting empty.
-            help_link().into_any_element()
-        };
+        let left: AnyElement =
+            if matches!(screen, Screen::Running(_)) {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .child(div().min_w_0().truncate().child(
+                        "playit and your tunnels will keep running when this window is closed.",
+                    ))
+                    .into_any_element()
+            } else {
+                // The recovery screens have nothing to say about closing the window, so the
+                // footer offers help instead of sitting empty.
+                help_link().into_any_element()
+            };
 
         let mut right = div()
             .flex()
@@ -3006,6 +3004,30 @@ fn toggle(id: &'static str, label: impl Into<SharedString>, on: bool) -> Statefu
         .hover(|style| style.text_color(theme::text()))
         .child(marker)
         .child(label.into())
+}
+
+/// Hover text, as GPUI tooltips must be views.
+struct Tooltip(SharedString);
+
+impl Render for Tooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(theme::border_strong())
+            .bg(theme::header_band())
+            .font_family(UI_FONT)
+            .font_weight(FontWeight::MEDIUM)
+            .text_xs()
+            .text_color(theme::text())
+            .child(self.0.clone())
+    }
+}
+
+fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |_, cx| cx.new(|_| Tooltip(text.into())).into()
 }
 
 #[derive(Clone, Copy)]
