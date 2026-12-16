@@ -163,17 +163,28 @@ impl AppState {
     /// Takes the clipboard's text as a link code. Returns the code to submit, or `None` when
     /// the clipboard holds no code and the setup screen now says so.
     pub fn paste_code(&mut self, clipboard: Option<String>) -> Option<String> {
-        let code = clipboard.as_deref().unwrap_or_default().trim();
+        self.submit_code(
+            clipboard.as_deref().unwrap_or_default(),
+            "The clipboard has no code. Copy the code from playit.gg, then paste it here.",
+        )
+    }
+
+    pub fn enter_code(&mut self, text: &str) -> Option<String> {
+        self.submit_code(
+            text,
+            "That isn't a setup code. Codes are 8 letters and numbers, like ABCD-2345.",
+        )
+    }
+
+    fn submit_code(&mut self, text: &str, refusal: &str) -> Option<String> {
+        let code = text.trim();
         // The clipboard can hold anything, such as a password. Only text shaped like a link
         // code is shown and sent to playit.gg.
         let symbols = code.chars().filter(|c| !matches!(c, '-' | ' '));
         let is_code_shaped = symbols.clone().count() == LINK_CODE_LEN
             && symbols.clone().all(|c| c.is_ascii_alphanumeric());
         if !is_code_shaped {
-            self.setup = Some(SetupStep::EnterCode(Some(
-                "The clipboard has no code. Copy the code from playit.gg, then paste it here."
-                    .to_string(),
-            )));
+            self.setup = Some(SetupStep::EnterCode(Some(refusal.to_string())));
             return None;
         }
         self.setup = Some(SetupStep::CheckingCode(code.to_string()));
@@ -386,6 +397,24 @@ mod tests {
         assert!(matches!(
             state.screen(),
             Screen::Setup(SetupStep::CheckingCode(code)) if code == "ABCD-2345"
+        ));
+    }
+
+    #[test]
+    fn typed_code_is_submitted_only_when_shaped_like_one() {
+        let mut state = connected(AgentLifecycle::WaitingForSecret);
+        state.begin_setup();
+
+        assert_eq!(state.enter_code("ABCD-23"), None);
+        assert!(matches!(
+            state.screen(),
+            Screen::Setup(SetupStep::EnterCode(Some(_)))
+        ));
+
+        assert_eq!(state.enter_code("abcd2345"), Some("abcd2345".to_string()));
+        assert!(matches!(
+            state.screen(),
+            Screen::Setup(SetupStep::CheckingCode(code)) if code == "abcd2345"
         ));
     }
 

@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClickEvent, ClipboardItem, Context,
-    CursorStyle, Decorations, Div, ElementId, FontWeight, HitboxBehavior, Hsla, ImageSource,
-    MouseButton, Pixels, Point, ResizeEdge, Resource, ScrollHandle, ScrollStrategy, SharedString,
-    Size, Stateful, Svg, Task, Tiling, Transformation, UniformListScrollHandle, Window,
-    WindowControls, canvas, div, img, linear_color_stop, linear_gradient, percentage, point,
-    prelude::*, px, svg, uniform_list,
+    CursorStyle, Decorations, Div, ElementId, FocusHandle, FontWeight, HitboxBehavior, Hsla,
+    ImageSource, KeyDownEvent, MouseButton, Pixels, Point, ResizeEdge, Resource, ScrollHandle,
+    ScrollStrategy, SharedString, Size, Stateful, Svg, Task, Tiling, Transformation,
+    UniformListScrollHandle, Window, WindowControls, canvas, div, img, linear_color_stop,
+    linear_gradient, percentage, point, prelude::*, px, svg, uniform_list,
 };
 use playit_ipc::model::{
     AccountStatus, AgentState, CertificateState, LogEntry, LogLevel, NoticeState,
@@ -214,6 +214,8 @@ const SECTION_TITLE_SIZE: f32 = 17.;
 const CARD_PADDING_AND_BORDER: f32 = 66.;
 /// Width of the Fix button on tunnel rows that need attention, so those buttons line up.
 const ROW_ACTION_WIDTH: f32 = 146.;
+/// A setup code is 8 letters and numbers; this leaves room for separators.
+const CODE_INPUT_MAX_LEN: usize = 16;
 const TOAST_DURATION: Duration = Duration::from_secs(2);
 /// Starting longer than this gets a "taking longer than usual" hint.
 const SLOW_START: Duration = Duration::from_secs(20);
@@ -237,6 +239,9 @@ pub struct PlayitWindow {
     show_debug_logs: bool,
     logs_expanded: bool,
     details_expanded: bool,
+    /// The setup code being typed, and the field it's typed into.
+    code_input: String,
+    code_focus: FocusHandle,
     dismissed_notices: HashSet<String>,
     toast: Option<(SharedString, Instant)>,
     command_error: Option<String>,
@@ -317,6 +322,8 @@ impl PlayitWindow {
             show_debug_logs: false,
             logs_expanded: false,
             details_expanded: false,
+            code_input: String::new(),
+            code_focus: cx.focus_handle(),
             dismissed_notices: HashSet::new(),
             toast: None,
             command_error: None,
@@ -341,6 +348,110 @@ impl PlayitWindow {
             self.log_scroll
                 .scroll_to_item(visible - 1, ScrollStrategy::Bottom);
         }
+    }
+
+    fn submit_code(&mut self, code: Option<String>) {
+        if let Some(code) = code {
+            self.code_input.clear();
+            self.send(UiCommand::SubmitLinkCode(code));
+        }
+    }
+
+    /// Edits the setup code field. Keys it doesn't use, such as shortcuts, pass through.
+    fn code_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = &keystroke.modifiers;
+        match keystroke.key.as_str() {
+            "enter" => {
+                let code = self.state.enter_code(&self.code_input);
+                self.submit_code(code);
+            }
+            "backspace" => {
+                self.code_input.pop();
+            }
+            "v" if modifiers.secondary(cx) => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.insert_code_text(&text);
+                }
+            }
+            _ if !(modifiers.control || modifiers.alt || modifiers.platform) => {
+                let Some(text) = &keystroke.key_char else {
+                    return;
+                };
+                self.insert_code_text(text);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn insert_code_text(&mut self, text: &str) {
+        for c in text
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        {
+            if self.code_input.len() >= CODE_INPUT_MAX_LEN {
+                break;
+            }
+            self.code_input.push(c);
+        }
+    }
+
+    fn render_code_input(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let focused = self.code_focus.is_focused(window);
+        let empty = self.code_input.is_empty();
+        let field = div()
+            .id("code-input")
+            .track_focus(&self.code_focus)
+            .flex()
+            .flex_1()
+            .items_center()
+            .h(px(36.))
+            .px_3()
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(if focused {
+                theme::primary_border()
+            } else {
+                theme::border_strong()
+            })
+            .bg(theme::inset())
+            .cursor(CursorStyle::IBeam)
+            .font_family(mono_font())
+            .text_size(px(15.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    window.focus(&view.code_focus, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(
+                cx.listener(|view, event: &KeyDownEvent, _, cx| view.code_key_down(event, cx)),
+            )
+            .when(!empty, |field| field.child(self.code_input.clone()))
+            .when(focused, |field| {
+                field.child(div().flex_none().w(px(2.)).h(px(18.)).bg(theme::text()))
+            })
+            .when(empty, |field| {
+                field.child(div().text_color(theme::placeholder()).child("ABCD-2345"))
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(field)
+            .child(
+                large(button("submit-code", "Connect", ButtonStyle::Primary, None)).on_click(
+                    cx.listener(|view, _, _, cx| {
+                        let code = view.state.enter_code(&view.code_input);
+                        view.submit_code(code);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .into_any_element()
     }
 
     fn send(&mut self, command: UiCommand) {
@@ -1270,7 +1381,7 @@ impl PlayitWindow {
         )
     }
 
-    fn render_message(&self, screen: &Screen, cx: &mut Context<Self>) -> Div {
+    fn render_message(&self, screen: &Screen, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut card = MessageCard::default();
 
         match screen {
@@ -1483,19 +1594,19 @@ impl PlayitWindow {
                             LINK_PAGE_URL,
                             ButtonStyle::Secondary,
                         ));
+                        card.form = Some(self.render_code_input(window, cx));
                         card.actions.push(
                             large(button(
                                 "paste-code",
                                 "Paste code",
-                                ButtonStyle::Primary,
+                                ButtonStyle::Secondary,
                                 Some(Icon::Copy),
                             ))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let clipboard =
                                     cx.read_from_clipboard().and_then(|item| item.text());
-                                if let Some(code) = view.state.paste_code(clipboard) {
-                                    view.send(UiCommand::SubmitLinkCode(code));
-                                }
+                                let code = view.state.paste_code(clipboard);
+                                view.submit_code(code);
                                 cx.notify();
                             }))
                             .into_any_element(),
@@ -1660,10 +1771,17 @@ impl Render for PlayitWindow {
                 })
             }
         };
+        // The code field takes the keyboard while it's waiting for a code, unless something
+        // else already has it.
+        if matches!(self.state.screen(), Screen::Setup(SetupStep::EnterCode(_)))
+            && window.focused(cx).is_none()
+        {
+            window.focus(&self.code_focus, cx);
+        }
         let screen = self.state.screen();
         let body = match &screen {
             Screen::Running(agent) => self.render_running(agent, compact, narrow, cx),
-            screen => self.render_message(screen, cx),
+            screen => self.render_message(screen, window, cx),
         };
 
         let mut root = div()
@@ -2029,6 +2147,8 @@ struct MessageCard {
     waiting: Option<SharedString>,
     /// A sentence introducing the action buttons, shown right above them.
     action_note: Option<String>,
+    /// An input shown above the actions.
+    form: Option<AnyElement>,
     actions: Vec<AnyElement>,
 }
 
@@ -2045,6 +2165,7 @@ impl Default for MessageCard {
             details: None,
             waiting: None,
             action_note: None,
+            form: None,
             actions: Vec::new(),
         }
     }
@@ -2153,12 +2274,16 @@ impl MessageCard {
         if let Some(note) = self.action_note {
             card = card.child(div().text_color(theme::muted()).child(note));
         }
+        if let Some(form) = self.form {
+            card = card.child(form);
+        }
         if !self.actions.is_empty() {
             card = card.child(div().flex().gap_2().children(self.actions));
         }
 
         if let Some(link) = self.link {
             let copy = link.clone();
+            let open = link.clone();
             card = card.child(
                 div()
                     .flex()
@@ -2178,11 +2303,17 @@ impl MessageCard {
                             .gap_3()
                             .child(
                                 div()
+                                    .id("open-link")
                                     .min_w_0()
                                     .truncate()
+                                    .cursor_pointer()
                                     .font_family(mono_font())
                                     .text_xs()
                                     .text_color(theme::link())
+                                    .hover(|style| {
+                                        style.text_color(theme::link_hover()).underline()
+                                    })
+                                    .on_click(move |_, _, cx| cx.open_url(&open))
                                     .child(link),
                             )
                             .child(
