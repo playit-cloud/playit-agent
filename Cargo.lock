@@ -3791,16 +3791,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kanal"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e3953adf0cd667798b396c2fa13552d6d9b3269d7dd1154c4c416442d1ff574"
-dependencies = [
- "futures-core",
- "lock_api",
-]
-
-[[package]]
 name = "keyboard-types"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4982,7 +4972,6 @@ dependencies = [
  "message-encoding",
  "playit-agent-proto",
  "playit-api-client",
- "playit-common",
  "rand 0.9.4",
  "rcgen",
  "rustls",
@@ -4994,7 +4983,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
- "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -5057,7 +5045,6 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "urlencoding",
  "uuid",
  "whoami",
  "winres",
@@ -5141,10 +5128,8 @@ version = "2.1.1"
 dependencies = [
  "dirs 6.0.0",
  "image",
- "kanal",
  "libc",
  "playit-ipc",
- "playitd",
  "rfd",
  "tao",
  "tokio",
@@ -7795,12 +7780,6 @@ dependencies = [
  "serde",
  "serde_derive",
 ]
-
-[[package]]
-name = "urlencoding"
-version = "2.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "usvg"
