@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Decorations,
-    Div, ElementId, FontWeight, HitboxBehavior, Hsla, ImageSource, MouseButton, Pixels, Point,
-    ResizeEdge, Resource, ScrollHandle, ScrollStrategy, SharedString, Size, Stateful, Svg, Task,
-    Tiling, Transformation, UniformListScrollHandle, Window, WindowControls, canvas, div, img,
-    linear_color_stop, linear_gradient, percentage, point, prelude::*, px, svg, uniform_list,
+    Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClickEvent, ClipboardItem, Context,
+    CursorStyle, Decorations, Div, ElementId, FontWeight, HitboxBehavior, Hsla, ImageSource,
+    MouseButton, Pixels, Point, ResizeEdge, Resource, ScrollHandle, ScrollStrategy, SharedString,
+    Size, Stateful, Svg, Task, Tiling, Transformation, UniformListScrollHandle, Window,
+    WindowControls, canvas, div, img, linear_color_stop, linear_gradient, percentage, point,
+    prelude::*, px, svg, uniform_list,
 };
 use playit_ipc::model::{
     AccountStatus, AgentState, CertificateState, LogEntry, LogLevel, NoticeState,
@@ -201,13 +202,17 @@ fn mono_font() -> &'static str {
 }
 
 const LOG_ROW_HEIGHT: f32 = 22.;
-/// An expanded log shows at most this many lines before it scrolls.
+const LOG_HEADER_HEIGHT: f32 = 44.;
+/// Outside the running screen, an expanded log shows at most this many lines before it
+/// scrolls.
 const LOG_MAX_ROWS: usize = 8;
+/// The running screen's log fills the window, but never shows fewer lines than this.
+const LOG_MIN_ROWS: usize = 4;
 const CARD_WIDTH: f32 = 580.;
 const SECTION_TITLE_SIZE: f32 = 17.;
 /// `p_8` on both sides plus the 1px border.
 const CARD_PADDING_AND_BORDER: f32 = 66.;
-/// Width of the action column on tunnel rows, so every row's button lines up.
+/// Width of the Fix button on tunnel rows that need attention, so those buttons line up.
 const ROW_ACTION_WIDTH: f32 = 146.;
 const TOAST_DURATION: Duration = Duration::from_secs(2);
 /// Starting longer than this gets a "taking longer than usual" hint.
@@ -227,6 +232,8 @@ pub struct PlayitWindow {
     attention_row: Rc<Cell<Option<Bounds<Pixels>>>>,
     log_scroll: UniformListScrollHandle,
     follow_logs: bool,
+    /// `logs_received` when auto-scroll last ran, so it scrolls only when a line arrives.
+    followed_logs: u64,
     show_debug_logs: bool,
     logs_expanded: bool,
     details_expanded: bool,
@@ -307,6 +314,7 @@ impl PlayitWindow {
             attention_row: Rc::default(),
             log_scroll: UniformListScrollHandle::new(),
             follow_logs: true,
+            followed_logs: 0,
             show_debug_logs: false,
             logs_expanded: false,
             details_expanded: false,
@@ -324,6 +332,14 @@ impl PlayitWindow {
             self.setup_link_opened = false;
             self.send(UiCommand::StartSetup);
         }
+        if self.followed_logs != self.state.logs_received {
+            self.scroll_logs_to_end();
+        }
+    }
+
+    /// Shows the newest log line when auto-scroll is on.
+    fn scroll_logs_to_end(&mut self) {
+        self.followed_logs = self.state.logs_received;
         let visible = self.visible_logs().len();
         if self.follow_logs && visible > 0 {
             self.log_scroll
@@ -534,11 +550,11 @@ impl PlayitWindow {
         if !has_tunnels {
             return body
                 .child(self.render_no_tunnels(&agent.agent_id))
-                .child(self.render_logs(true, cx));
+                .child(self.render_logs(true, true, cx));
         }
         body.child(self.render_tunnels(agent, compact, narrow, cx))
             .child(self.render_stats())
-            .child(self.render_logs(true, cx))
+            .child(self.render_logs(true, true, cx))
     }
 
     fn render_notice(
@@ -699,8 +715,8 @@ impl PlayitWindow {
                         TunnelRow {
                             address: tunnel.display_address.clone(),
                             has_address: true,
-                            status: Some(("Disabled".into(), theme::warning())),
-                            quiet_status: false,
+                            copy: None,
+                            status: TunnelStatus::disabled(),
                             detail: div()
                                 .flex()
                                 .items_center()
@@ -748,16 +764,8 @@ impl PlayitWindow {
                         TunnelRow {
                             address: tunnel.display_address.clone(),
                             has_address: true,
-                            status: Some((
-                                if narrow {
-                                    "No certificate"
-                                } else {
-                                    "Certificate failed"
-                                }
-                                .into(),
-                                theme::warning(),
-                            )),
-                            quiet_status: false,
+                            copy: None,
+                            status: TunnelStatus::certificate_failed(narrow),
                             detail: div()
                                 .flex()
                                 .items_center()
@@ -806,16 +814,8 @@ impl PlayitWindow {
                         TunnelRow {
                             address: tunnel.display_address.clone(),
                             has_address: true,
-                            status: Some((
-                                if narrow {
-                                    "Setting up"
-                                } else {
-                                    "Getting certificate"
-                                }
-                                .into(),
-                                theme::info(),
-                            )),
-                            quiet_status: false,
+                            copy: None,
+                            status: TunnelStatus::getting_certificate(narrow),
                             detail: div()
                                 .flex()
                                 .items_center()
@@ -854,26 +854,14 @@ impl PlayitWindow {
                         TunnelRow {
                             address: tunnel.display_address.clone(),
                             has_address: true,
-                            status: Some((
-                                if narrow { "Active" } else { "Tunnel active" }.into(),
-                                theme::success(),
-                            )),
-                            quiet_status: true,
+                            copy: Some(Rc::new(cx.listener(move |view, _, _, cx| {
+                                view.copy(address.clone(), "address", cx)
+                            }))),
+                            status: TunnelStatus::active(),
                             detail,
                             needs_attention: false,
                             position: None,
-                            action: Some(
-                                row_button(
-                                    ("copy-tunnel", ix),
-                                    "Copy address",
-                                    ButtonStyle::Secondary,
-                                    Icon::Copy,
-                                )
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.copy(address.clone(), "address", cx)
-                                }))
-                                .into_any_element(),
-                            ),
+                            action: None,
                             manage_url: Some(tunnel_url(&tunnel.id)),
                         },
                     )
@@ -891,8 +879,8 @@ impl PlayitWindow {
                     TunnelRow {
                         address: pending.id.clone(),
                         has_address: false,
-                        status: Some(("Setting up".into(), theme::info())),
-                        quiet_status: false,
+                        copy: None,
+                        status: TunnelStatus::setting_up(),
                         detail: div()
                             .flex()
                             .items_center()
@@ -1058,31 +1046,31 @@ impl PlayitWindow {
                 div()
                     .px_4()
                     .pt_3()
-                    .child(section_title("Traffic", "totals since playit started")),
+                    .child(section_title("Traffic", "since playit started")),
             )
             .child(
                 div()
                     .flex()
                     .child(stat_cell(
-                        Icon::ArrowDown,
-                        "Received by this computer",
+                        Some(Icon::ArrowDown),
+                        "Received",
                         format_bytes(stats.bytes_in),
                         None,
                         true,
                     ))
                     .child(stat_cell(
-                        Icon::ArrowUp,
-                        "Sent by this computer",
+                        Some(Icon::ArrowUp),
+                        "Sent",
                         format_bytes(stats.bytes_out),
                         None,
                         true,
                     ))
                     .child(stat_cell(
-                        Icon::Plug,
-                        "Open connections now",
+                        None,
+                        "Connections",
                         (stats.active_tcp + stats.active_udp).to_string(),
                         Some(format!(
-                            "{} TCP, {} UDP",
+                            "({} TCP, {} UDP)",
                             stats.active_tcp, stats.active_udp
                         )),
                         false,
@@ -1091,11 +1079,11 @@ impl PlayitWindow {
     }
 
     /// The activity log starts collapsed. Its header counts recorded problems, quietly while
-    /// the agent is healthy, so they stay findable without reading as current faults.
-    fn render_logs(&self, healthy: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// the agent is healthy, so they stay findable without reading as current faults. With
+    /// `fill`, the expanded log takes the height left above the footer.
+    fn render_logs(&self, healthy: bool, fill: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let expanded = self.logs_expanded;
         let visible = self.visible_logs();
-        let hidden = self.state.logs.len() - visible.len();
         let warnings = visible
             .iter()
             .filter(|entry| matches!(entry.level, LogLevel::Warn))
@@ -1115,8 +1103,7 @@ impl PlayitWindow {
             .text_xs()
             .text_color(theme::faint())
             .child(plural(visible.len(), "message"));
-        // While the agent runs, logged problems are history: they're counted in muted text
-        // and called "logged" so they don't read as a current fault.
+        // While the agent runs, logged problems are history, so they're counted in muted text.
         if healthy && (errors > 0 || warnings > 0) {
             let mut counts = Vec::new();
             if errors > 0 {
@@ -1125,7 +1112,7 @@ impl PlayitWindow {
             if warnings > 0 {
                 counts.push(plural(warnings, "warning"));
             }
-            summary = summary.child(format!("· {} logged this session", counts.join(" and ")));
+            summary = summary.child(format!("· {}", counts.join(" and ")));
         }
 
         let title = div()
@@ -1162,7 +1149,7 @@ impl PlayitWindow {
             .child(summary)
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.logs_expanded = !expanded;
-                view.after_state_change();
+                view.scroll_logs_to_end();
                 cx.notify();
             }));
 
@@ -1176,26 +1163,19 @@ impl PlayitWindow {
                     toggle("follow-logs", "Auto-scroll", self.follow_logs).on_click(cx.listener(
                         |view, _, _, cx| {
                             view.follow_logs = !view.follow_logs;
-                            view.after_state_change();
+                            view.scroll_logs_to_end();
                             cx.notify();
                         },
                     )),
                 )
                 .child(
-                    toggle(
-                        "debug-logs",
-                        if hidden > 0 && !self.show_debug_logs {
-                            SharedString::from(format!("Show {hidden} technical"))
-                        } else {
-                            SharedString::from("Show technical")
-                        },
-                        self.show_debug_logs,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.show_debug_logs = !view.show_debug_logs;
-                        view.after_state_change();
-                        cx.notify();
-                    })),
+                    toggle("debug-logs", "Debug", self.show_debug_logs)
+                        .tooltip(tooltip("Show DEBUG and TRACE logs."))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.show_debug_logs = !view.show_debug_logs;
+                            view.scroll_logs_to_end();
+                            cx.notify();
+                        })),
                 )
                 .child(
                     button(
@@ -1218,14 +1198,24 @@ impl PlayitWindow {
             .items_center()
             .justify_between()
             .gap_3()
-            .h(px(44.))
+            .h(px(LOG_HEADER_HEIGHT))
             .when(expanded, |header| {
                 header.border_b_1().border_color(theme::border())
             })
             .child(title)
             .children(controls);
 
-        let panel = panel().flex().flex_col().flex_none().child(header);
+        let fill = fill && expanded;
+        let panel = panel()
+            .flex()
+            .flex_col()
+            .when(fill, |panel| {
+                panel
+                    .flex_1()
+                    .min_h(px(LOG_HEADER_HEIGHT + LOG_MIN_ROWS as f32 * LOG_ROW_HEIGHT))
+            })
+            .when(!fill, |panel| panel.flex_none())
+            .child(header);
         if !expanded {
             return panel;
         }
@@ -1239,31 +1229,38 @@ impl PlayitWindow {
             );
         }
 
-        let rows = visible.len().min(LOG_MAX_ROWS);
         let list = uniform_list(
             "logs",
             visible.len(),
             cx.processor(|view, range: std::ops::Range<usize>, _window, _cx| {
                 let today = Local::now().date_naive();
-                let show_target = view.show_debug_logs;
                 view.visible_logs()[range]
                     .iter()
-                    .map(|entry| log_row(entry, today, show_target))
+                    .map(|entry| log_row(entry, today))
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(self.log_scroll.clone())
-        .h(px(rows as f32 * LOG_ROW_HEIGHT));
+        .track_scroll(self.log_scroll.clone());
+        // A filling list takes its height from the panel, so its rows don't stretch the page.
+        let list = if fill {
+            list.flex_1().h_0()
+        } else {
+            list.h(px(visible.len().min(LOG_MAX_ROWS) as f32 * LOG_ROW_HEIGHT))
+        };
 
+        let scrollbar = log_scrollbar(&self.log_scroll);
         panel.child(
             div()
                 .relative()
+                .flex()
+                .flex_col()
+                .when(fill, |area| area.flex_1().min_h_0())
                 .py_1()
                 .bg(theme::bg())
                 .font_family(mono_font())
                 .text_size(px(12.5))
                 .child(list)
-                .when(visible.len() > LOG_MAX_ROWS, |area| {
+                .when(scrollbar.is_some(), |area| {
                     // A fade over the top edge hides the partly scrolled-off line.
                     area.child(div().absolute().top_0().left_0().right_0().h(px(16.)).bg(
                         linear_gradient(
@@ -1272,7 +1269,8 @@ impl PlayitWindow {
                             linear_color_stop(theme::bg().opacity(0.), 1.),
                         ),
                     ))
-                }),
+                })
+                .children(scrollbar),
         )
     }
 
@@ -1529,7 +1527,7 @@ impl PlayitWindow {
             .iter()
             .any(|entry| matches!(entry.level, LogLevel::Warn | LogLevel::Error));
         if !self.state.logs.is_empty() && (has_problems || !matches!(screen, Screen::Setup(_))) {
-            group = group.child(self.render_logs(false, cx));
+            group = group.child(self.render_logs(false, false, cx));
         }
         div()
             .flex()
@@ -1546,24 +1544,22 @@ impl PlayitWindow {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let left: AnyElement = if matches!(screen, Screen::Running(_)) {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .min_w_0()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child("Closing this window keeps playit and your tunnels running."),
-                )
-                .into_any_element()
-        } else {
-            // The recovery screens have nothing to say about closing the window, so the
-            // footer offers help instead of sitting empty.
-            help_link().into_any_element()
-        };
+        let left: AnyElement =
+            if matches!(screen, Screen::Running(_)) {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .child(div().min_w_0().truncate().child(
+                        "playit and your tunnels will keep running when this window is closed.",
+                    ))
+                    .into_any_element()
+            } else {
+                // The recovery screens have nothing to say about closing the window, so the
+                // footer offers help instead of sitting empty.
+                help_link().into_any_element()
+            };
 
         let mut right = div()
             .flex()
@@ -2424,14 +2420,74 @@ fn unreachable_guidance(mode: SessionMode, error: &str, start_failed: bool) -> U
     }
 }
 
+type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// A tunnel's state: a colored dot before the address, named on hover, and a label after
+/// it for every state but active, so status never depends on color alone.
+struct TunnelStatus {
+    label: &'static str,
+    tone: Tone,
+    /// Active is the usual state, so only the exceptions spell themselves out.
+    show_label: bool,
+}
+
+impl TunnelStatus {
+    fn active() -> Self {
+        Self {
+            label: "Active",
+            tone: theme::success(),
+            show_label: false,
+        }
+    }
+
+    fn disabled() -> Self {
+        Self {
+            label: "Disabled",
+            tone: theme::warning(),
+            show_label: true,
+        }
+    }
+
+    fn certificate_failed(narrow: bool) -> Self {
+        Self {
+            label: if narrow {
+                "No certificate"
+            } else {
+                "Certificate failed"
+            },
+            tone: theme::warning(),
+            show_label: true,
+        }
+    }
+
+    fn getting_certificate(narrow: bool) -> Self {
+        Self {
+            label: if narrow {
+                "Setting up"
+            } else {
+                "Getting certificate"
+            },
+            tone: theme::info(),
+            show_label: true,
+        }
+    }
+
+    fn setting_up() -> Self {
+        Self {
+            label: "Setting up",
+            tone: theme::info(),
+            show_label: true,
+        }
+    }
+}
+
 struct TunnelRow {
     address: String,
     /// Pending tunnels show their name, which isn't something to share yet.
     has_address: bool,
-    /// The row's state in words, so status never depends on color alone.
-    status: Option<(SharedString, Tone)>,
-    /// The healthy state reads as a dot and plain text so the exceptions' badges stand out.
-    quiet_status: bool,
+    /// Copies the address, from the button beside it or a click on the address itself.
+    copy: Option<ClickHandler>,
+    status: TunnelStatus,
     detail: Div,
     /// Marks a row that needs the user with an orange edge.
     needs_attention: bool,
@@ -2442,21 +2498,26 @@ struct TunnelRow {
     manage_url: Option<String>,
 }
 
-/// One tunnel: the address with its status label, a detail line, and an action in a
-/// fixed-width column so every row's button lines up.
+/// One tunnel: a status dot, the address with its copy button and any status label, a
+/// detail line, and the row's actions at the right edge.
 fn tunnel_row(
     id: impl Into<ElementId>,
     compact: bool,
     narrow: bool,
     row: TunnelRow,
 ) -> impl IntoElement {
+    let copy = row.copy;
+    let status = row.status;
+    // As tall as the copy button, so the dot centers on the address in every row.
     let address_line = div()
         .flex()
         .items_center()
         .gap_2()
         .min_w_0()
+        .min_h(px(24.))
         .child(
             div()
+                .id("address")
                 .min_w_0()
                 .truncate()
                 .text_size(px(15.))
@@ -2468,18 +2529,29 @@ fn tunnel_row(
                 } else {
                     theme::text()
                 })
-                .child(row.address),
+                .child(row.address)
+                .when_some(copy.clone(), |address, copy| {
+                    address.on_click(move |event, window, cx| copy(event, window, cx))
+                }),
         )
-        .children(row.status.map(|(label, tone)| {
-            if row.quiet_status {
-                quiet_status_label(label, tone.strong).into_any_element()
-            } else {
-                chip(label, tone).into_any_element()
-            }
-        }));
+        .children(copy.map(|copy| {
+            icon_button("copy-address", Icon::Copy, ButtonStyle::Secondary)
+                .on_click(move |event, window, cx| copy(event, window, cx))
+        }))
+        .when(status.show_label, |line| {
+            line.child(chip(status.label, status.tone))
+        });
+    let status_dot = div()
+        .id("status")
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(12.))
+        .h(px(24.))
+        .child(dot(status.tone.strong))
+        .tooltip(tooltip(status.label));
     let detail = div().flex().min_w_0().text_size(px(14.)).child(row.detail);
-    // Rows with any action keep both slots so the buttons stay in columns. Narrow windows
-    // shorten the Copy button so the address keeps its width and Manage its label.
     let has_actions = row.action.is_some() || row.manage_url.is_some();
     let needs_attention = row.needs_attention;
     let actions = div()
@@ -2487,7 +2559,7 @@ fn tunnel_row(
         .flex_none()
         .items_center()
         .gap_3()
-        .child(
+        .children(row.action.map(|action| {
             div()
                 .flex()
                 .flex_none()
@@ -2496,25 +2568,21 @@ fn tunnel_row(
                 } else {
                     ROW_ACTION_WIDTH
                 }))
-                .children(row.action),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .w(px(MANAGE_LINK_WIDTH))
-                .children(row.manage_url.map(|url| {
-                    button(
-                        SharedString::from(format!("manage-{url}")),
-                        "Manage",
-                        ButtonStyle::Ghost,
-                        Some(Icon::External),
-                    )
-                    .w_full()
-                    .py_1p5()
-                    .on_click(move |_, _, cx| cx.open_url(&url))
-                })),
-        );
+                .child(action)
+        }))
+        .children(row.manage_url.map(|url| {
+            div().flex().flex_none().w(px(MANAGE_LINK_WIDTH)).child(
+                button(
+                    SharedString::from(format!("manage-{url}")),
+                    "Manage",
+                    ButtonStyle::Ghost,
+                    Some(Icon::External),
+                )
+                .w_full()
+                .py_1p5()
+                .on_click(move |_, _, cx| cx.open_url(&url)),
+            )
+        }));
 
     div()
         .id(id)
@@ -2558,21 +2626,56 @@ fn tunnel_row(
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(address_line)
-                .child(detail),
+                .items_start()
+                .gap_2()
+                .child(status_dot)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(address_line)
+                        .child(detail),
+                ),
         )
         .when(has_actions, |row| row.child(actions))
 }
 
-/// The Copy column in narrow windows, with tighter room around the button's label.
+/// The Fix column in narrow windows, with tighter room around the button's label.
 const NARROW_ROW_ACTION_WIDTH: f32 = 120.;
 
 /// Width of the "Manage" link column on tunnel rows.
 const MANAGE_LINK_WIDTH: f32 = 88.;
 
-fn log_row(entry: &LogEntry, today: chrono::NaiveDate, show_target: bool) -> Div {
+/// The log's scroll position, from the list's last layout. The list sits inside the log
+/// area's `py_1`, so the thumb is offset by that padding.
+fn log_scrollbar(handle: &UniformListScrollHandle) -> Option<Div> {
+    let state = handle.0.borrow();
+    let size = state.last_item_size?;
+    let viewport = size.item.height;
+    let max_scroll = size.contents.height - viewport;
+    if max_scroll <= px(1.) || viewport <= px(0.) {
+        return None;
+    }
+    let scrolled = -state.base_handle.offset().y;
+    let track = viewport - px(4.);
+    let thumb = (track * (viewport / size.contents.height)).max(px(24.));
+    let top = px(6.) + (track - thumb) * (scrolled / max_scroll).clamp(0., 1.);
+    Some(
+        div()
+            .absolute()
+            .top(top)
+            .right(px(3.))
+            .w(px(6.))
+            .h(thumb)
+            .rounded_full()
+            .bg(theme::border_strong()),
+    )
+}
+
+fn log_row(entry: &LogEntry, today: chrono::NaiveDate) -> Div {
     let (level_color, level_fill, message_color) = match entry.level {
         LogLevel::Error => (
             theme::danger().text,
@@ -2613,14 +2716,12 @@ fn log_row(entry: &LogEntry, today: chrono::NaiveDate, show_target: bool) -> Div
                     .child(level_label(&entry.level)),
             ),
         )
-        .when(show_target, |row| {
-            row.child(
-                div()
-                    .flex_none()
-                    .text_color(theme::faint())
-                    .child(format!("{}:", short_target(&entry.target))),
-            )
-        })
+        .child(
+            div()
+                .flex_none()
+                .text_color(theme::faint())
+                .child(format!("{}:", short_target(&entry.target))),
+        )
         .child(
             div()
                 .min_w_0()
@@ -2702,7 +2803,7 @@ fn certificate_note(certificate: &CertificateState) -> &'static str {
     }
 }
 
-/// Describes where a tunnel forwards to, naming this computer instead of a loopback address.
+/// Describes where a tunnel forwards to, calling a loopback address local.
 fn destination_label(destination: &str) -> String {
     let (host, port) = match destination.rsplit_once(':') {
         Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
@@ -2712,7 +2813,7 @@ fn destination_label(destination: &str) -> String {
     };
     let loopback = host == "localhost" || host == "::1" || host.starts_with("127.");
     match (loopback, port) {
-        (true, Some(port)) => format!("this computer, port {port}"),
+        (true, Some(port)) => format!("local port {port}"),
         (true, None) => "this computer".to_string(),
         (false, Some(port)) => format!("{host}, port {port}"),
         (false, None) => destination.to_string(),
@@ -2793,18 +2894,6 @@ fn pill(label: &'static str, tone: Tone) -> impl IntoElement {
         .child(label)
 }
 
-fn quiet_status_label(label: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_1p5()
-        .text_xs()
-        .text_color(theme::muted())
-        .child(dot(color))
-        .child(label.into())
-}
-
 fn chip(label: impl Into<SharedString>, tone: Tone) -> impl IntoElement {
     div()
         .flex_none()
@@ -2872,8 +2961,9 @@ fn header_stat(label: &'static str, value: AnyElement) -> impl IntoElement {
         .child(value)
 }
 
+/// A traffic figure over its label. Transfer figures lead with their direction's arrow.
 fn stat_cell(
-    icon_kind: Icon,
+    direction: Option<Icon>,
     label: &'static str,
     value: String,
     detail: Option<String>,
@@ -2894,24 +2984,18 @@ fn stat_cell(
         .child(
             div()
                 .flex()
-                .items_center()
-                .gap_1p5()
-                .text_size(px(13.))
-                .text_color(theme::faint())
-                .child(icon(icon_kind, 14., theme::faint()))
-                .child(div().truncate().child(label)),
-        )
-        .child(
-            div()
-                .flex()
                 .items_end()
                 .gap_2()
                 .min_w_0()
                 .child(
                     div()
+                        .flex()
                         .flex_none()
+                        .items_center()
+                        .gap_1()
                         .text_xl()
                         .font_weight(FontWeight::BOLD)
+                        .children(direction.map(|kind| icon(kind, 20., theme::text())))
                         .child(value),
                 )
                 // Bottom-aligned with a small lift so the small text's baseline meets the
@@ -2925,6 +3009,13 @@ fn stat_cell(
                         .text_color(theme::faint())
                         .child(detail)
                 })),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(13.))
+                .text_color(theme::faint())
+                .child(label),
         )
 }
 
@@ -2956,6 +3047,30 @@ fn toggle(id: &'static str, label: impl Into<SharedString>, on: bool) -> Statefu
         .hover(|style| style.text_color(theme::text()))
         .child(marker)
         .child(label.into())
+}
+
+/// Hover text, as GPUI tooltips must be views.
+struct Tooltip(SharedString);
+
+impl Render for Tooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(theme::border_strong())
+            .bg(theme::header_band())
+            .font_family(UI_FONT)
+            .font_weight(FontWeight::MEDIUM)
+            .text_xs()
+            .text_color(theme::text())
+            .child(self.0.clone())
+    }
+}
+
+fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |_, cx| cx.new(|_| Tooltip(text.into())).into()
 }
 
 #[derive(Clone, Copy)]
@@ -3042,6 +3157,14 @@ fn row_button(
         .justify_center()
         .px_3()
         .py_1p5()
+}
+
+/// A square button that shows only an icon.
+fn icon_button(id: impl Into<ElementId>, kind: Icon, style: ButtonStyle) -> Stateful<Div> {
+    button(id, "", style, Some(kind))
+        .size(px(24.))
+        .p_0()
+        .justify_center()
 }
 
 /// A taller button for the main action of a screen.
@@ -3168,12 +3291,9 @@ mod tests {
     }
 
     #[test]
-    fn loopback_destinations_name_this_computer() {
-        assert_eq!(
-            destination_label("127.0.0.1:25565"),
-            "this computer, port 25565"
-        );
-        assert_eq!(destination_label("[::1]:8080"), "this computer, port 8080");
+    fn loopback_destinations_are_local() {
+        assert_eq!(destination_label("127.0.0.1:25565"), "local port 25565");
+        assert_eq!(destination_label("[::1]:8080"), "local port 8080");
         assert_eq!(destination_label("localhost"), "this computer");
         assert_eq!(
             destination_label("192.168.1.20:19132"),
