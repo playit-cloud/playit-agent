@@ -20,9 +20,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::assets::{Icon, LOGO_MARK, LOGO_WORDMARK};
 use crate::backend::{BackendEvent, CommandOutcome, START_NEEDS_PASSWORD, SetupStep, UiCommand};
 use crate::state::{
-    ACCOUNT_AGENTS_URL, ACCOUNT_UPGRADE_URL, ACCOUNT_URL, AppState, Screen, SessionMode,
-    disabled_reason, format_bytes, format_uptime, level_label, log_time_label, new_tunnel_url,
-    short_target, tunnel_url,
+    ACCOUNT_AGENTS_URL, ACCOUNT_UPGRADE_URL, ACCOUNT_URL, AppState, LINK_PAGE_URL, Screen,
+    SessionMode, disabled_reason, format_bytes, format_uptime, level_label, log_time_label,
+    new_tunnel_url, short_target, tunnel_url,
 };
 
 const SUPPORT_URL: &str = "https://playit.gg/support";
@@ -237,7 +237,6 @@ pub struct PlayitWindow {
     show_debug_logs: bool,
     logs_expanded: bool,
     details_expanded: bool,
-    setup_link_opened: bool,
     dismissed_notices: HashSet<String>,
     toast: Option<(SharedString, Instant)>,
     command_error: Option<String>,
@@ -318,7 +317,6 @@ impl PlayitWindow {
             show_debug_logs: false,
             logs_expanded: false,
             details_expanded: false,
-            setup_link_opened: false,
             dismissed_notices: HashSet::new(),
             toast: None,
             command_error: None,
@@ -329,8 +327,6 @@ impl PlayitWindow {
     fn after_state_change(&mut self) {
         if self.state.needs_setup() {
             self.state.begin_setup();
-            self.setup_link_opened = false;
-            self.send(UiCommand::StartSetup);
         }
         if self.followed_logs != self.state.logs_received {
             self.scroll_logs_to_end();
@@ -1446,19 +1442,19 @@ impl PlayitWindow {
                     ButtonStyle::Secondary,
                 ));
             }
-            Screen::Setup(setup) => {
+            Screen::Setup(step) => {
                 card.badge = Badge::Icon(Icon::Link);
                 card.tone = theme::brand();
                 card.title = "Connect playit to your account".into();
                 card.body = vec![
-                    "Link this computer to your playit account to start sharing your servers."
+                    "Get a setup code at playit.gg/account/agents/link, copy it, then paste it here."
                         .into(),
                 ];
-                match &setup.step {
+                match step {
                     SetupStep::Rejected | SetupStep::Failed(_) => {
                         card.badge = Badge::Icon(Icon::XCircle);
                         card.tone = theme::danger();
-                        card.body = vec![match &setup.step {
+                        card.body = vec![match step {
                             SetupStep::Failed(error) => format!("Setup didn't finish: {error}"),
                             _ => "Setup was declined in the browser.".to_string(),
                         }];
@@ -1471,41 +1467,66 @@ impl PlayitWindow {
                             ))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.state.begin_setup();
-                                view.setup_link_opened = false;
-                                view.send(UiCommand::StartSetup);
                                 cx.notify();
                             }))
                             .into_any_element(),
                         );
                     }
-                    step => {
-                        card.steps = Some(setup_progress(step, self.setup_link_opened));
-                        card.waiting = Some(
-                            match step {
-                                SetupStep::Preparing => "Preparing your setup link…",
-                                SetupStep::Approved => "Approved. Finishing setup…",
-                                _ => "Waiting for you to finish in your browser…",
-                            }
-                            .into(),
-                        );
-                        if let Some(url) = setup.url.clone() {
-                            let open_url = url.clone();
-                            card.actions.push(
-                                large(button(
-                                    "open-setup",
-                                    "Open setup page",
-                                    ButtonStyle::Primary,
-                                    Some(Icon::External),
-                                ))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.setup_link_opened = true;
-                                    cx.open_url(&open_url);
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
-                            );
-                            card.link = Some(url);
+                    SetupStep::EnterCode(refused) => {
+                        card.steps = Some(setup_progress(step));
+                        if let Some(refused) = refused {
+                            card.body.push(refused.clone());
                         }
+                        card.actions.push(link_button(
+                            "get-code",
+                            "Get a code",
+                            LINK_PAGE_URL,
+                            ButtonStyle::Secondary,
+                        ));
+                        card.actions.push(
+                            large(button(
+                                "paste-code",
+                                "Paste code",
+                                ButtonStyle::Primary,
+                                Some(Icon::Copy),
+                            ))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let clipboard =
+                                    cx.read_from_clipboard().and_then(|item| item.text());
+                                if let Some(code) = view.state.paste_code(clipboard) {
+                                    view.send(UiCommand::SubmitLinkCode(code));
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        );
+                    }
+                    SetupStep::CheckingCode(code) => {
+                        card.steps = Some(setup_progress(step));
+                        card.body.push(format!("Code: {code}"));
+                        card.waiting = Some("Checking the code…".into());
+                    }
+                    SetupStep::WaitingForApproval(url) => {
+                        card.steps = Some(setup_progress(step));
+                        card.body = vec!["Approve this computer in your browser.".into()];
+                        card.waiting = Some("Waiting for approval…".into());
+                        let open_url = url.clone();
+                        card.actions.push(
+                            large(button(
+                                "open-approval",
+                                "Approve in your browser",
+                                ButtonStyle::Primary,
+                                Some(Icon::External),
+                            ))
+                            .on_click(move |_, _, cx| cx.open_url(&open_url))
+                            .into_any_element(),
+                        );
+                        card.link = Some(url.clone());
+                    }
+                    SetupStep::Approved => {
+                        card.steps = Some(setup_progress(step));
+                        card.body = vec!["This computer is approved.".into()];
+                        card.waiting = Some("Finishing setup…".into());
                     }
                 }
             }
@@ -2172,10 +2193,7 @@ impl MessageCard {
                                     Some(Icon::Copy),
                                 )
                                 .on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        view.setup_link_opened = true;
-                                        view.copy(copy.clone(), "link", cx)
-                                    },
+                                    move |view, _, _, cx| view.copy(copy.clone(), "link", cx),
                                 )),
                             ),
                     ),
@@ -2268,13 +2286,11 @@ enum StepState {
 }
 
 /// The two things the user does; the waiting line under the card covers the rest.
-fn setup_progress(step: &SetupStep, link_opened: bool) -> [StepState; 2] {
+fn setup_progress(step: &SetupStep) -> [StepState; 2] {
     use StepState::*;
     match step {
-        SetupStep::Preparing => [Active, Todo],
-        SetupStep::WaitingForUserVisit if link_opened => [Done, Active],
-        SetupStep::WaitingForUserVisit => [Active, Todo],
-        SetupStep::WaitingForUser => [Done, Active],
+        SetupStep::EnterCode(_) | SetupStep::CheckingCode(_) => [Active, Todo],
+        SetupStep::WaitingForApproval(_) => [Done, Active],
         SetupStep::Approved => [Done, Done],
         SetupStep::Rejected | SetupStep::Failed(_) => [Todo, Todo],
     }
@@ -2282,8 +2298,8 @@ fn setup_progress(step: &SetupStep, link_opened: bool) -> [StepState; 2] {
 
 fn render_steps(steps: [StepState; 2]) -> impl IntoElement {
     const LABELS: [&str; 2] = [
-        "Open the setup page",
-        "Sign in or create a free account, then approve this computer",
+        "Paste the code from playit.gg",
+        "Approve this computer in your browser",
     ];
     div()
         .flex()

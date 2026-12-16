@@ -7,7 +7,7 @@
 | `running.png` | Running at the default size, with active, pending and disabled tunnels and an update notice |
 | `empty.png` | Running with no tunnels, on a guest account |
 | `running-small-640x480.png` | Running at the minimum window size |
-| `setup.png` | First-time setup, waiting for the browser |
+| `setup.png` | First-time setup, waiting for a setup code |
 | `starting.png`, `error.png`, `invalid-secret.png`, `over-limit.png` | The agent's other lifecycle states |
 | `unreachable.png` | No daemon on the socket |
 | `wayland-titlebar.png` | Running inside a nested weston, with the title bar the GUI draws on Wayland |
@@ -24,7 +24,7 @@ Linux with:
 - `Xvfb` and `openbox`: the X server and window manager. Without a window manager the window stays black.
 - A Vulkan driver. GPUI renders with Vulkan; on a machine without a GPU, Mesa's software driver (lavapipe, in `mesa-vulkan-drivers`) works.
 - `xdotool` and `xwininfo` to find and resize windows, and ImageMagick's `import` to capture them.
-- `python3`, for the stand-in playit API that keeps the setup screen waiting (`api_stub.py`).
+- `python3`, to find cargo's target directory.
 - `weston`, optional, for `wayland-titlebar.png`.
 
 On Debian or Ubuntu:
