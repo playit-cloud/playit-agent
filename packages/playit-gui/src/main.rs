@@ -5,8 +5,8 @@ use std::borrow::Cow;
 
 use clap::Parser;
 use gpui::{
-    App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowOptions, actions, prelude::*, px, size,
+    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    actions, prelude::*, px, size,
 };
 use playit_ipc::ipc::get_default_socket_path;
 use tracing_subscriber::EnvFilter;
@@ -88,7 +88,7 @@ fn main() {
         outcome_tx,
     );
 
-    Application::new()
+    gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             if let Err(error) = cx.text_system().add_fonts(
@@ -105,7 +105,7 @@ fn main() {
                 KeyBinding::new("ctrl-q", Quit, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
@@ -114,7 +114,7 @@ fn main() {
 
             let bounds = Bounds::centered(None, size(px(1040.), px(800.)), cx);
             let state = AppState::new(socket_path, session_mode);
-            cx.open_window(
+            let open_window = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(640.), px(480.))),
@@ -131,8 +131,11 @@ fn main() {
                     ..Default::default()
                 },
                 |_, cx| cx.new(|cx| PlayitWindow::new(state, command_tx, event_rx, outcome_rx, cx)),
-            )
-            .expect("failed to open the playit window");
+            );
+            cx.spawn(async move |_| {
+                open_window.await.expect("failed to open the playit window");
+            })
+            .detach();
             cx.activate(true);
         });
 
