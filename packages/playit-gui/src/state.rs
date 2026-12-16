@@ -84,6 +84,8 @@ pub struct AppState {
     pub lifecycle: AgentLifecycle,
     pub stats: ConnectionStats,
     pub logs: VecDeque<LogEntry>,
+    /// Every log entry received, including those since dropped from `logs`.
+    pub logs_received: u64,
     pub setup: Option<SetupState>,
     /// When the agent entered its current lifecycle state, to notice slow starts.
     pub lifecycle_since: Instant,
@@ -99,6 +101,7 @@ impl AppState {
             lifecycle: AgentLifecycle::Starting,
             stats: ConnectionStats::default(),
             logs: VecDeque::with_capacity(LOG_CAPACITY),
+            logs_received: 0,
             setup: None,
             lifecycle_since: Instant::now(),
         }
@@ -149,6 +152,7 @@ impl AppState {
             self.logs.pop_front();
         }
         self.logs.push_back(user_facing_log(entry));
+        self.logs_received += 1;
     }
 
     /// The daemon is waiting for a secret and no claim is in progress yet.
