@@ -26,7 +26,6 @@ pub enum Icon {
     Minus,
     Loader,
     Play,
-    Plug,
     Plus,
     Power,
     Refresh,
@@ -55,7 +54,6 @@ const ALL: &[Icon] = &[
     Icon::Minus,
     Icon::Loader,
     Icon::Play,
-    Icon::Plug,
     Icon::Plus,
     Icon::Power,
     Icon::Refresh,
@@ -86,7 +84,6 @@ impl Icon {
             Self::Minus => "icons/minus.svg",
             Self::Loader => "icons/loader.svg",
             Self::Play => "icons/play.svg",
-            Self::Plug => "icons/plug.svg",
             Self::Plus => "icons/plus.svg",
             Self::Power => "icons/power.svg",
             Self::Refresh => "icons/refresh.svg",
@@ -132,9 +129,6 @@ impl Icon {
             }
             Self::Loader => r#"<path d="M21 12a9 9 0 1 1-6.2-8.6"/>"#,
             Self::Play => r#"<path d="M8 5.5v13l10.5-6.5z" fill="black"/>"#,
-            Self::Plug => {
-                r#"<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>"#
-            }
             Self::Plus => r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#,
             Self::Power => r#"<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/>"#,
             Self::Refresh => r#"<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>"#,

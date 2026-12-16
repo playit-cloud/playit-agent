@@ -716,8 +716,7 @@ impl PlayitWindow {
                             address: tunnel.display_address.clone(),
                             has_address: true,
                             copy: None,
-                            status: Some(("Disabled".into(), theme::warning())),
-                            quiet_status: false,
+                            status: TunnelStatus::disabled(),
                             detail: div()
                                 .flex()
                                 .items_center()
@@ -766,16 +765,7 @@ impl PlayitWindow {
                             address: tunnel.display_address.clone(),
                             has_address: true,
                             copy: None,
-                            status: Some((
-                                if narrow {
-                                    "No certificate"
-                                } else {
-                                    "Certificate failed"
-                                }
-                                .into(),
-                                theme::warning(),
-                            )),
-                            quiet_status: false,
+                            status: TunnelStatus::certificate_failed(narrow),
                             detail: div()
                                 .flex()
                                 .items_center()
@@ -825,16 +815,7 @@ impl PlayitWindow {
                             address: tunnel.display_address.clone(),
                             has_address: true,
                             copy: None,
-                            status: Some((
-                                if narrow {
-                                    "Setting up"
-                                } else {
-                                    "Getting certificate"
-                                }
-                                .into(),
-                                theme::info(),
-                            )),
-                            quiet_status: false,
+                            status: TunnelStatus::getting_certificate(narrow),
                             detail: div()
                                 .flex()
                                 .items_center()
@@ -876,8 +857,7 @@ impl PlayitWindow {
                             copy: Some(Rc::new(cx.listener(move |view, _, _, cx| {
                                 view.copy(address.clone(), "address", cx)
                             }))),
-                            status: Some(("Active".into(), theme::success())),
-                            quiet_status: true,
+                            status: TunnelStatus::active(),
                             detail,
                             needs_attention: false,
                             position: None,
@@ -900,8 +880,7 @@ impl PlayitWindow {
                         address: pending.id.clone(),
                         has_address: false,
                         copy: None,
-                        status: Some(("Setting up".into(), theme::info())),
-                        quiet_status: false,
+                        status: TunnelStatus::setting_up(),
                         detail: div()
                             .flex()
                             .items_center()
@@ -1073,22 +1052,22 @@ impl PlayitWindow {
                 div()
                     .flex()
                     .child(stat_cell(
-                        Icon::ArrowDown,
-                        "Received by this computer",
+                        Some(Icon::ArrowDown),
+                        "Received",
                         format_bytes(stats.bytes_in),
                         None,
                         true,
                     ))
                     .child(stat_cell(
-                        Icon::ArrowUp,
-                        "Sent by this computer",
+                        Some(Icon::ArrowUp),
+                        "Sent",
                         format_bytes(stats.bytes_out),
                         None,
                         true,
                     ))
                     .child(stat_cell(
-                        Icon::Plug,
-                        "Active connections",
+                        None,
+                        "Connections",
                         (stats.active_tcp + stats.active_udp).to_string(),
                         Some(format!(
                             "({} TCP, {} UDP)",
@@ -2443,16 +2422,72 @@ fn unreachable_guidance(mode: SessionMode, error: &str, start_failed: bool) -> U
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
+/// A tunnel's state: a colored dot before the address, named on hover, and a label after
+/// it for every state but active, so status never depends on color alone.
+struct TunnelStatus {
+    label: &'static str,
+    tone: Tone,
+    /// Active is the usual state, so only the exceptions spell themselves out.
+    show_label: bool,
+}
+
+impl TunnelStatus {
+    fn active() -> Self {
+        Self {
+            label: "Active",
+            tone: theme::success(),
+            show_label: false,
+        }
+    }
+
+    fn disabled() -> Self {
+        Self {
+            label: "Disabled",
+            tone: theme::warning(),
+            show_label: true,
+        }
+    }
+
+    fn certificate_failed(narrow: bool) -> Self {
+        Self {
+            label: if narrow {
+                "No certificate"
+            } else {
+                "Certificate failed"
+            },
+            tone: theme::warning(),
+            show_label: true,
+        }
+    }
+
+    fn getting_certificate(narrow: bool) -> Self {
+        Self {
+            label: if narrow {
+                "Setting up"
+            } else {
+                "Getting certificate"
+            },
+            tone: theme::info(),
+            show_label: true,
+        }
+    }
+
+    fn setting_up() -> Self {
+        Self {
+            label: "Setting up",
+            tone: theme::info(),
+            show_label: true,
+        }
+    }
+}
+
 struct TunnelRow {
     address: String,
     /// Pending tunnels show their name, which isn't something to share yet.
     has_address: bool,
     /// Copies the address, from the button beside it or a click on the address itself.
     copy: Option<ClickHandler>,
-    /// The row's state in words, so status never depends on color alone.
-    status: Option<(SharedString, Tone)>,
-    /// The healthy state reads as a dot and plain text so the exceptions' badges stand out.
-    quiet_status: bool,
+    status: TunnelStatus,
     detail: Div,
     /// Marks a row that needs the user with an orange edge.
     needs_attention: bool,
@@ -2463,8 +2498,8 @@ struct TunnelRow {
     manage_url: Option<String>,
 }
 
-/// One tunnel: the address with its copy button and status label, a detail line, and the
-/// row's actions at the right edge.
+/// One tunnel: a status dot, the address with its copy button and any status label, a
+/// detail line, and the row's actions at the right edge.
 fn tunnel_row(
     id: impl Into<ElementId>,
     compact: bool,
@@ -2472,11 +2507,14 @@ fn tunnel_row(
     row: TunnelRow,
 ) -> impl IntoElement {
     let copy = row.copy;
+    let status = row.status;
+    // As tall as the copy button, so the dot centers on the address in every row.
     let address_line = div()
         .flex()
         .items_center()
         .gap_2()
         .min_w_0()
+        .min_h(px(24.))
         .child(
             div()
                 .id("address")
@@ -2500,13 +2538,19 @@ fn tunnel_row(
             icon_button("copy-address", Icon::Copy, ButtonStyle::Secondary)
                 .on_click(move |event, window, cx| copy(event, window, cx))
         }))
-        .children(row.status.map(|(label, tone)| {
-            if row.quiet_status {
-                quiet_status_label(label, tone.strong).into_any_element()
-            } else {
-                chip(label, tone).into_any_element()
-            }
-        }));
+        .when(status.show_label, |line| {
+            line.child(chip(status.label, status.tone))
+        });
+    let status_dot = div()
+        .id("status")
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(12.))
+        .h(px(24.))
+        .child(dot(status.tone.strong))
+        .tooltip(tooltip(status.label));
     let detail = div().flex().min_w_0().text_size(px(14.)).child(row.detail);
     let has_actions = row.action.is_some() || row.manage_url.is_some();
     let needs_attention = row.needs_attention;
@@ -2582,10 +2626,19 @@ fn tunnel_row(
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(address_line)
-                .child(detail),
+                .items_start()
+                .gap_2()
+                .child(status_dot)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(address_line)
+                        .child(detail),
+                ),
         )
         .when(has_actions, |row| row.child(actions))
 }
@@ -2841,18 +2894,6 @@ fn pill(label: &'static str, tone: Tone) -> impl IntoElement {
         .child(label)
 }
 
-fn quiet_status_label(label: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_1p5()
-        .text_xs()
-        .text_color(theme::muted())
-        .child(dot(color))
-        .child(label.into())
-}
-
 fn chip(label: impl Into<SharedString>, tone: Tone) -> impl IntoElement {
     div()
         .flex_none()
@@ -2920,8 +2961,9 @@ fn header_stat(label: &'static str, value: AnyElement) -> impl IntoElement {
         .child(value)
 }
 
+/// A traffic figure over its label. Transfer figures lead with their direction's arrow.
 fn stat_cell(
-    icon_kind: Icon,
+    direction: Option<Icon>,
     label: &'static str,
     value: String,
     detail: Option<String>,
@@ -2942,24 +2984,18 @@ fn stat_cell(
         .child(
             div()
                 .flex()
-                .items_center()
-                .gap_1p5()
-                .text_size(px(13.))
-                .text_color(theme::faint())
-                .child(icon(icon_kind, 14., theme::faint()))
-                .child(div().truncate().child(label)),
-        )
-        .child(
-            div()
-                .flex()
                 .items_end()
                 .gap_2()
                 .min_w_0()
                 .child(
                     div()
+                        .flex()
                         .flex_none()
+                        .items_center()
+                        .gap_1()
                         .text_xl()
                         .font_weight(FontWeight::BOLD)
+                        .children(direction.map(|kind| icon(kind, 20., theme::text())))
                         .child(value),
                 )
                 // Bottom-aligned with a small lift so the small text's baseline meets the
@@ -2973,6 +3009,13 @@ fn stat_cell(
                         .text_color(theme::faint())
                         .child(detail)
                 })),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(13.))
+                .text_color(theme::faint())
+                .child(label),
         )
 }
 
