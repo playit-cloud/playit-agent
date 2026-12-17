@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::io::IsTerminal;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use playit_agent_core::agent_control::errors::SetupError;
 use playit_agent_core::utils::now_milli;
 use playit_api_client::http_client::HttpClientError;
 use playit_api_client::{PlayitApi, api::*};
+use playitd::VersionDetails;
 
 use crate::signal_handle::get_signal_handle;
 use crate::ui::{ConsoleUi, UISettings};
@@ -85,14 +87,17 @@ enum Commands {
     #[cfg(target_os = "macos")]
     Uninstall,
 
-    /// Removes the secret key on your system so the playit agent can be re-claimed
+    /// Removes the secret key on your system so the playit agent can be set up again
     Reset,
 
     /// Shows the file path where the playit secret can be found
     SecretPath,
 
-    /// Setup playit by provisioning a new secret to playitd
-    Setup,
+    /// Link playit to your account with a code from https://playit.gg/account/agents/link
+    Setup {
+        /// The code shown on playit.gg. Asked for when left out
+        code: Option<String>,
+    },
 
     /// Account management commands
     Account {
@@ -226,8 +231,8 @@ async fn run_cli() -> Result<std::process::ExitCode, CliError> {
             run_status_command(&target).await?;
         }
         Some(Commands::Version) => println!("{}", env!("CARGO_PKG_VERSION")),
-        Some(Commands::Setup) => {
-            run_setup_flow(&mut console, &target, service_manager).await?;
+        Some(Commands::Setup { code }) => {
+            run_setup_flow(&mut console, &target, service_manager, code).await?;
         }
         #[cfg(target_os = "macos")]
         Some(Commands::Uninstall) => {
@@ -308,45 +313,137 @@ pub async fn run_setup_flow(
     console: &mut ConsoleUi,
     target: &CliTarget,
     service_manager: ServiceManagerMode,
+    code: Option<String>,
 ) -> Result<(), CliError> {
     ensure_service_waiting_for_secret(console, target, service_manager).await?;
 
-    let claim_code = claim_generate();
-    let url = claim_url(&claim_code)?;
-    console
-        .write_screen(format!(
-            "Open this link to finish setting up playit:\n{url}"
-        ))
-        .await;
-
-    #[cfg(target_os = "windows")]
-    if let Err(error) = playitd::windows::open_url(&url) {
-        tracing::warn!(%error, "failed to open the setup link in the browser");
-    }
-
-    #[cfg(target_os = "macos")]
-    if let Err(error) = std::process::Command::new("open").arg(&url).status() {
-        tracing::warn!(%error, "failed to open the setup link in the browser");
-    }
-
-    let key = claim_exchange(console, &claim_code, ClaimAgentType::Assignable, 0).await?;
+    let key = link_agent(console, code, std::io::stdin().is_terminal()).await?;
     provision_service_secret(console, target, &key, service_manager).await?;
-
-    let api = PlayitApi::create(API_BASE.to_string(), Some(key));
-    if let Ok(session) = api.login_guest().await {
-        console
-            .write_screen(format!(
-                "Guest login:\nhttps://playit.gg/login/guest-account/{}",
-                session.session_key
-            ))
-            .await;
-        tokio::time::sleep(Duration::from_secs(10)).await;
-    }
 
     console
         .write_screen("playit setup is complete. The background service is ready.")
         .await;
     Ok(())
+}
+
+const LINK_PAGE_URL: &str = "https://playit.gg/account/agents/link";
+const ENTER_CODE_PROMPT: &str = "Enter the code from playit.gg: ";
+
+/// Trades a link code for a secret key, then waits for the user to approve it in the
+/// browser. The key does not authenticate until then.
+async fn link_agent(
+    console: &mut ConsoleUi,
+    code: Option<String>,
+    interactive: bool,
+) -> Result<String, CliError> {
+    let mut code = code.filter(|code| !code.is_empty());
+    if code.is_none() {
+        if !interactive {
+            return Err(CliError::LinkCodeMissing);
+        }
+        console
+            .write_screen(format!("Get a setup code at:\n{LINK_PAGE_URL}"))
+            .await;
+        open_in_browser(LINK_PAGE_URL);
+    }
+
+    let version = VersionDetails::from_cargo_package().map_err(CliError::ServiceError)?;
+    let api = PlayitApi::create(API_BASE.to_string(), None);
+    let mut prompt = ENTER_CODE_PROMPT.to_string();
+
+    let linked = loop {
+        let code = match code.take() {
+            Some(code) => code,
+            None => console.read_line(prompt.clone()).await?,
+        };
+        if code.is_empty() {
+            continue;
+        }
+
+        let request = version
+            .link_submit_request(code)
+            .map_err(CliError::ServiceError)?;
+        match api.v1_agents_link_submit(request).await {
+            Ok(linked) => break linked,
+            Err(ApiError::Fail(error)) => {
+                let message = refused_link_code_message(error, interactive)?;
+                prompt = format!("{message}\n{ENTER_CODE_PROMPT}");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+
+    console
+        .write_screen(format!(
+            "Approve this program in your browser:\n{}",
+            linked.approval_url
+        ))
+        .await;
+    open_in_browser(&linked.approval_url);
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let status = api
+            .v1_agents_link_status(ReqAgentsLinkStatusV1 {
+                agent_secret_key: linked.agent_secret_key.clone(),
+            })
+            .await;
+        match status {
+            Ok(response) => match response.status {
+                AgentLinkStatus::Pending => {}
+                AgentLinkStatus::Approved => return Ok(linked.agent_secret_key),
+                AgentLinkStatus::Rejected => return Err(CliError::AgentLinkRejected),
+                AgentLinkStatus::Expired => return Err(CliError::AgentLinkExpired),
+            },
+            Err(ApiError::Fail(AgentLinkStatusError::AgentNotFound)) => {
+                return Err(CliError::AgentLinkRemoved);
+            }
+            // Approval can take hours, so errors are retried until the status is final.
+            Err(_) => {}
+        }
+    }
+}
+
+/// What to show before asking for another code, or the error that ends setup when a new code
+/// cannot help or there is no terminal to ask at.
+fn refused_link_code_message(
+    error: AgentLinkSubmitError,
+    interactive: bool,
+) -> Result<String, CliError> {
+    let message = match error {
+        AgentLinkSubmitError::CodeNotFound => {
+            "That code was not found. Check it and try again.".to_string()
+        }
+        AgentLinkSubmitError::CodeExpired => {
+            format!("That code has expired. Get a new one at {LINK_PAGE_URL}")
+        }
+        AgentLinkSubmitError::CodeAlreadyUsed => {
+            format!("That code was already used. Get a new one at {LINK_PAGE_URL}")
+        }
+        AgentLinkSubmitError::AgentVersionNotFound => {
+            return Err(CliError::AgentVersionNotRegistered);
+        }
+    };
+    if !interactive {
+        return Err(CliError::LinkCodeRefused(message));
+    }
+    Ok(message)
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    if let Err(error) = playitd::windows::open_url(url) {
+        tracing::warn!(%error, "failed to open the link in the browser");
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Err(error) = std::process::Command::new("open").arg(url).status() {
+        tracing::warn!(%error, "failed to open the link in the browser");
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = url;
 }
 
 pub fn claim_generate() -> String {
@@ -482,6 +579,12 @@ pub enum CliError {
     InvalidPortCount,
     InvalidMappingOverride,
     AgentClaimRejected,
+    LinkCodeMissing,
+    LinkCodeRefused(String),
+    AgentVersionNotRegistered,
+    AgentLinkRejected,
+    AgentLinkExpired,
+    AgentLinkRemoved,
     InvalidConfigFile,
     TunnelNotFound(Uuid),
     TimedOut,
@@ -501,9 +604,27 @@ impl Error for CliError {}
 impl Display for CliError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ServiceError(message) | Self::IpcError(message) | Self::ApiFail(message) => {
-                write!(f, "{message}")
-            }
+            Self::ServiceError(message)
+            | Self::IpcError(message)
+            | Self::ApiFail(message)
+            | Self::LinkCodeRefused(message) => write!(f, "{message}"),
+            Self::LinkCodeMissing => write!(
+                f,
+                "Get a setup code at {LINK_PAGE_URL}, then run `playit setup <CODE>`."
+            ),
+            Self::AgentVersionNotRegistered => write!(
+                f,
+                "This version of playit is not registered with playit.gg. Update playit, then run setup again."
+            ),
+            Self::AgentLinkRejected => write!(f, "Setup was not approved in the browser."),
+            Self::AgentLinkExpired => write!(
+                f,
+                "Setup was not approved within 24 hours. Get a new code at {LINK_PAGE_URL}, then run setup again."
+            ),
+            Self::AgentLinkRemoved => write!(
+                f,
+                "This program was removed from your playit account before it was approved. Run setup again."
+            ),
             _ => write!(f, "{:?}", self),
         }
     }
@@ -571,6 +692,48 @@ mod tests {
         };
 
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn refused_link_code_asks_again_only_when_a_new_code_can_help() {
+        use AgentLinkSubmitError::*;
+
+        // At a terminal, a code problem asks for another code.
+        for error in [CodeNotFound, CodeExpired, CodeAlreadyUsed] {
+            assert!(refused_link_code_message(error, true).is_ok(), "{error:?}");
+        }
+
+        // Without a terminal, every refusal ends setup with the message.
+        for error in [CodeNotFound, CodeExpired, CodeAlreadyUsed] {
+            assert!(
+                matches!(
+                    refused_link_code_message(error, false),
+                    Err(CliError::LinkCodeRefused(_))
+                ),
+                "{error:?}"
+            );
+        }
+
+        // An unregistered version needs an update, not a new code.
+        for interactive in [true, false] {
+            assert!(matches!(
+                refused_link_code_message(AgentVersionNotFound, interactive),
+                Err(CliError::AgentVersionNotRegistered)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_without_a_code_or_terminal_explains_how_to_pass_one() {
+        let mut console = ConsoleUi::new(UISettings { auto_answer: None });
+
+        for code in [None, Some(String::new())] {
+            let error = link_agent(&mut console, code, false).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Get a setup code at https://playit.gg/account/agents/link, then run `playit setup <CODE>`."
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]

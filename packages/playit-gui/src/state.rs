@@ -14,6 +14,9 @@ pub const ACCOUNT_URL: &str = "https://playit.gg/account";
 pub const ACCOUNT_AGENTS_URL: &str = "https://playit.gg/account/agents";
 const ACCOUNT_TUNNELS_URL: &str = "https://playit.gg/account/tunnels";
 pub const ACCOUNT_UPGRADE_URL: &str = "https://playit.gg/account/upgrade";
+pub const LINK_PAGE_URL: &str = "https://playit.gg/account/agents/link";
+/// Letters and digits in a link code, not counting the separators playit.gg may show.
+const LINK_CODE_LEN: usize = 8;
 const NEW_TUNNEL_URL: &str = "https://playit.gg/account/setup/new-tunnel";
 
 /// The website's page for one tunnel.
@@ -47,12 +50,6 @@ pub enum Connection {
     Connected,
 }
 
-#[derive(Clone, Debug)]
-pub struct SetupState {
-    pub url: Option<String>,
-    pub step: SetupStep,
-}
-
 /// What the window shows, derived from the connection and the agent lifecycle.
 pub enum Screen<'a> {
     Connecting,
@@ -61,7 +58,7 @@ pub enum Screen<'a> {
         error: &'a str,
         start_error: Option<&'a str>,
     },
-    Setup(&'a SetupState),
+    Setup(&'a SetupStep),
     InvalidSecret {
         message: &'a str,
     },
@@ -86,7 +83,7 @@ pub struct AppState {
     pub logs: VecDeque<LogEntry>,
     /// Every log entry received, including those since dropped from `logs`.
     pub logs_received: u64,
-    pub setup: Option<SetupState>,
+    pub setup: Option<SetupStep>,
     /// When the agent entered its current lifecycle state, to notice slow starts.
     pub lifecycle_since: Instant,
 }
@@ -126,12 +123,9 @@ impl AppState {
             BackendEvent::Unreachable { error, start_error } => {
                 self.connection = Connection::Unreachable { error, start_error };
             }
-            BackendEvent::Setup { url, step } => {
+            BackendEvent::Setup(step) => {
                 if let Some(setup) = &mut self.setup {
-                    if url.is_some() {
-                        setup.url = url;
-                    }
-                    setup.step = step;
+                    *setup = step;
                 }
             }
         }
@@ -155,7 +149,7 @@ impl AppState {
         self.logs_received += 1;
     }
 
-    /// The daemon is waiting for a secret and no claim is in progress yet.
+    /// The daemon is waiting for a secret and setup has not started yet.
     pub fn needs_setup(&self) -> bool {
         matches!(self.connection, Connection::Connected)
             && matches!(self.lifecycle, AgentLifecycle::WaitingForSecret)
@@ -163,10 +157,38 @@ impl AppState {
     }
 
     pub fn begin_setup(&mut self) {
-        self.setup = Some(SetupState {
-            url: None,
-            step: SetupStep::Preparing,
-        });
+        self.setup = Some(SetupStep::EnterCode(None));
+    }
+
+    /// Takes the clipboard's text as a link code. Returns the code to submit, or `None` when
+    /// the clipboard holds no code and the setup screen now says so.
+    pub fn paste_code(&mut self, clipboard: Option<String>) -> Option<String> {
+        self.submit_code(
+            clipboard.as_deref().unwrap_or_default(),
+            "The clipboard has no code. Copy the code from playit.gg, then paste it here.",
+        )
+    }
+
+    pub fn enter_code(&mut self, text: &str) -> Option<String> {
+        self.submit_code(
+            text,
+            "That isn't a setup code. Codes are 8 letters and numbers, like ABCD-2345.",
+        )
+    }
+
+    fn submit_code(&mut self, text: &str, refusal: &str) -> Option<String> {
+        let code = text.trim();
+        // The clipboard can hold anything, such as a password. Only text shaped like a link
+        // code is shown and sent to playit.gg.
+        let symbols = code.chars().filter(|c| !matches!(c, '-' | ' '));
+        let is_code_shaped = symbols.clone().count() == LINK_CODE_LEN
+            && symbols.clone().all(|c| c.is_ascii_alphanumeric());
+        if !is_code_shaped {
+            self.setup = Some(SetupStep::EnterCode(Some(refusal.to_string())));
+            return None;
+        }
+        self.setup = Some(SetupStep::CheckingCode(code.to_string()));
+        Some(code.to_string())
     }
 
     pub fn screen(&self) -> Screen<'_> {
@@ -335,7 +357,65 @@ mod tests {
         assert!(state.needs_setup());
         state.begin_setup();
         assert!(!state.needs_setup());
-        assert!(matches!(state.screen(), Screen::Setup(_)));
+        assert!(matches!(
+            state.screen(),
+            Screen::Setup(SetupStep::EnterCode(None))
+        ));
+    }
+
+    #[test]
+    fn pasted_code_is_submitted_only_when_the_clipboard_holds_one() {
+        let mut state = connected(AgentLifecycle::WaitingForSecret);
+        state.begin_setup();
+
+        // Text that is not shaped like a code is not submitted, and the screen says why.
+        let not_codes = [
+            "",
+            " \n",
+            "ABCD-234",
+            "ABCD-23456",
+            "hunter2!",
+            "https://playit.gg",
+        ];
+        for clipboard in not_codes
+            .map(|text| Some(text.to_string()))
+            .into_iter()
+            .chain([None])
+        {
+            assert_eq!(state.paste_code(clipboard), None);
+            assert!(matches!(
+                state.screen(),
+                Screen::Setup(SetupStep::EnterCode(Some(_)))
+            ));
+        }
+
+        // A code is submitted without surrounding whitespace and shown while it's checked.
+        assert_eq!(
+            state.paste_code(Some(" ABCD-2345\n".into())),
+            Some("ABCD-2345".to_string())
+        );
+        assert!(matches!(
+            state.screen(),
+            Screen::Setup(SetupStep::CheckingCode(code)) if code == "ABCD-2345"
+        ));
+    }
+
+    #[test]
+    fn typed_code_is_submitted_only_when_shaped_like_one() {
+        let mut state = connected(AgentLifecycle::WaitingForSecret);
+        state.begin_setup();
+
+        assert_eq!(state.enter_code("ABCD-23"), None);
+        assert!(matches!(
+            state.screen(),
+            Screen::Setup(SetupStep::EnterCode(Some(_)))
+        ));
+
+        assert_eq!(state.enter_code("abcd2345"), Some("abcd2345".to_string()));
+        assert!(matches!(
+            state.screen(),
+            Screen::Setup(SetupStep::CheckingCode(code)) if code == "abcd2345"
+        ));
     }
 
     #[test]
