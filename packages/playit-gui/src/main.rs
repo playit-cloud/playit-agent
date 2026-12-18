@@ -99,6 +99,7 @@ fn main() {
             ) {
                 tracing::warn!("failed to load the bundled Inter font: {error}");
             }
+            gpui_base::init(cx);
             view::init_mono_font(cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
@@ -130,7 +131,12 @@ fn main() {
                     }),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|cx| PlayitWindow::new(state, command_tx, event_rx, outcome_rx, cx)),
+                |window, cx| {
+                    let view = cx.new(|cx| {
+                        PlayitWindow::new(state, command_tx, event_rx, outcome_rx, window, cx)
+                    });
+                    cx.new(|cx| gpui_base::Root::new(view, window, cx))
+                },
             );
             cx.spawn(async move |_| {
                 open_window.await.expect("failed to open the playit window");

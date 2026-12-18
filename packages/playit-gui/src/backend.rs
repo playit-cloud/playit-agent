@@ -7,14 +7,14 @@ use std::time::Duration;
 
 use playit_api_client::PlayitApi;
 use playit_api_client::api::{
-    ApiError, ClaimAgentType, ClaimSetupResponse, ReqClaimExchange, ReqClaimSetup,
+    AgentLinkStatus, AgentLinkStatusError, AgentLinkSubmitError, ApiError, ReqAgentsLinkStatusV1,
 };
 use playit_ipc::ipc::IpcClient;
 use playit_ipc::model::{ServiceUpdate, SubscribeResponse};
-use rand::Rng;
+use playitd::VersionDetails;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
@@ -29,25 +29,34 @@ pub enum BackendEvent {
         /// Why starting the installed service failed, when the window tried.
         start_error: Option<String>,
     },
-    Setup {
-        url: Option<String>,
-        step: SetupStep,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetupStep {
-    Preparing,
-    WaitingForUserVisit,
-    WaitingForUser,
+    EnterCode(Option<CodeError>),
+    CheckingCode,
+    WaitingForApproval { url: String, reconnecting: bool },
     Approved,
-    Rejected,
+    UpdateRequired,
     Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeError {
+    Invalid,
+    NotFound,
+    Expired,
+    AlreadyUsed,
+    Unavailable,
 }
 
 #[derive(Debug)]
 pub enum UiCommand {
-    StartSetup,
+    SubmitLinkCode {
+        code: String,
+        updates: UnboundedSender<SetupStep>,
+        finish: oneshot::Receiver<()>,
+    },
     ResetSecret,
     /// Open the guest account's one-click login link, which the daemon creates on request.
     OpenGuestLogin,
@@ -95,16 +104,10 @@ pub fn spawn(
     runtime.spawn(run_subscription(
         socket_path.clone(),
         manage_service,
-        events.clone(),
+        events,
         reconnect.clone(),
     ));
-    runtime.spawn(run_commands(
-        socket_path,
-        events,
-        commands,
-        outcomes,
-        reconnect,
-    ));
+    runtime.spawn(run_commands(socket_path, commands, outcomes, reconnect));
 }
 
 async fn run_subscription(
@@ -276,20 +279,18 @@ async fn subscribe(
 
 async fn run_commands(
     socket_path: String,
-    events: UnboundedSender<BackendEvent>,
     mut commands: UnboundedReceiver<UiCommand>,
     outcomes: UnboundedSender<CommandOutcome>,
     reconnect: Arc<Reconnect>,
 ) {
-    let mut setup: Option<JoinHandle<()>> = None;
-
     while let Some(command) = commands.recv().await {
         match command {
-            UiCommand::StartSetup => {
-                if let Some(previous) = setup.take() {
-                    previous.abort();
-                }
-                setup = Some(tokio::spawn(run_setup(socket_path.clone(), events.clone())));
+            UiCommand::SubmitLinkCode {
+                code,
+                updates,
+                finish,
+            } => {
+                tokio::spawn(run_setup(socket_path.clone(), code, updates, finish));
             }
             UiCommand::ResetSecret => {
                 let socket_path = socket_path.clone();
@@ -336,10 +337,6 @@ async fn run_commands(
             }
         }
     }
-
-    if let Some(setup) = setup {
-        setup.abort();
-    }
 }
 
 async fn reset_secret(socket_path: &str) -> Result<(), String> {
@@ -370,86 +367,110 @@ async fn account_login_url(socket_path: &str) -> Result<String, String> {
         .map_err(|error| format!("Could not open your playit account: {error}"))
 }
 
-/// Claims a new agent in the browser and hands its secret to the daemon, mirroring
-/// `playit setup` in the CLI.
-async fn run_setup(socket_path: String, events: UnboundedSender<BackendEvent>) {
-    let send = |url: Option<String>, step: SetupStep| {
-        let _ = events.send(BackendEvent::Setup { url, step });
+/// Links this computer with a code from playit.gg and hands its secret to the daemon,
+/// mirroring `playit setup` in the CLI.
+async fn run_setup(
+    socket_path: String,
+    code: String,
+    updates: UnboundedSender<SetupStep>,
+    finish: oneshot::Receiver<()>,
+) {
+    // Each attempt has its own receiver. Going back closes it, including during a request.
+    let result = tokio::select! {
+        _ = updates.closed() => return,
+        result = link_agent(code, &updates) => result,
     };
-
-    let mut code = [0u8; 5];
-    rand::rng().fill(&mut code);
-    let code = hex::encode(code);
-    send(
-        Some(format!("https://playit.gg/claim/{code}")),
-        SetupStep::Preparing,
-    );
-
-    match claim_secret(&code, &send).await {
-        Ok(Some(secret)) => {
-            if let Err(error) = provision_secret(&socket_path, &secret).await {
-                send(None, SetupStep::Failed(error));
-            }
+    let secret = match result {
+        Ok(secret) => secret,
+        Err(step) => {
+            let _ = updates.send(step);
+            return;
         }
-        Ok(None) => send(None, SetupStep::Rejected),
-        Err(error) => send(None, SetupStep::Failed(error)),
+    };
+    if confirm_approval(&updates, finish).await
+        && let Err(error) = provision_secret(&socket_path, &secret).await
+    {
+        let _ = updates.send(SetupStep::Failed(error));
     }
 }
 
-/// Waits for the claim to be approved and returns its secret, or `None` if it was rejected.
-async fn claim_secret(
-    code: &str,
-    send: &impl Fn(Option<String>, SetupStep),
-) -> Result<Option<String>, String> {
+/// Approval can race with "Use another code". Wait for the window to accept
+/// this attempt before writing its secret to the daemon.
+async fn confirm_approval(
+    updates: &UnboundedSender<SetupStep>,
+    finish: oneshot::Receiver<()>,
+) -> bool {
+    updates.send(SetupStep::Approved).is_ok() && finish.await.is_ok()
+}
+
+/// Trades the code for a secret key and waits for the user to approve it in the browser. The
+/// key does not authenticate until then. `Err` is the step to show instead.
+async fn link_agent(
+    code: String,
+    updates: &UnboundedSender<SetupStep>,
+) -> Result<String, SetupStep> {
     let api_base = std::env::var("API_BASE").unwrap_or_else(|_| "https://api.playit.gg".into());
     let api = PlayitApi::create(api_base, None);
-    let mut last_step = SetupStep::Preparing;
+    let request = VersionDetails::from_cargo_package()
+        .and_then(|version| version.link_submit_request(code))
+        .map_err(SetupStep::Failed)?;
 
+    let timeout = Duration::from_secs(15);
+    let linked = match tokio::time::timeout(timeout, api.v1_agents_link_submit(request)).await {
+        Ok(Ok(linked)) => linked,
+        Ok(Err(ApiError::Fail(error))) => return Err(refused_code_step(error)),
+        _ => return Err(SetupStep::EnterCode(Some(CodeError::Unavailable))),
+    };
+    let waiting = |reconnecting| {
+        let _ = updates.send(SetupStep::WaitingForApproval {
+            url: linked.approval_url.clone(),
+            reconnecting,
+        });
+    };
+    let mut reconnecting = false;
+    waiting(false);
     loop {
-        let step = match api
-            .claim_setup(ReqClaimSetup {
-                code: code.to_string(),
-                agent_type: ClaimAgentType::Assignable,
-                version: format!("playit {}", env!("CARGO_PKG_VERSION")),
-            })
-            .await
-        {
-            Ok(ClaimSetupResponse::WaitingForUserVisit) => SetupStep::WaitingForUserVisit,
-            Ok(ClaimSetupResponse::WaitingForUser) => SetupStep::WaitingForUser,
-            Ok(ClaimSetupResponse::UserAccepted) => {
-                send(None, SetupStep::Approved);
-                break;
-            }
-            Ok(ClaimSetupResponse::UserRejected) => return Ok(None),
-            Err(error) => {
-                tracing::warn!(?error, "failed loading claim setup");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-        };
-
-        if step != last_step {
-            send(None, step.clone());
-            last_step = step;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    loop {
-        match api
-            .claim_exchange(ReqClaimExchange {
-                code: code.to_string(),
-            })
-            .await
-        {
-            Ok(response) => return Ok(Some(response.secret_key)),
-            Err(ApiError::Fail(status)) => {
-                tracing::info!(?status, "waiting for claim exchange");
-            }
-            Err(error) => return Err(format!("Failed to finish setup: {error}")),
-        }
         tokio::time::sleep(Duration::from_secs(2)).await;
+        let status = api.v1_agents_link_status(ReqAgentsLinkStatusV1 {
+            agent_secret_key: linked.agent_secret_key.clone(),
+        });
+        let retrying = match tokio::time::timeout(timeout, status).await {
+            Ok(Ok(response)) => match response.status {
+                AgentLinkStatus::Pending => false,
+                AgentLinkStatus::Approved => return Ok(linked.agent_secret_key),
+                AgentLinkStatus::Rejected => {
+                    return Err(SetupStep::Failed(
+                        "This connection was declined in the browser.".into(),
+                    ));
+                }
+                AgentLinkStatus::Expired => {
+                    return Err(SetupStep::Failed(
+                        "Approval expired. Get a new setup code to try again.".into(),
+                    ));
+                }
+            },
+            Ok(Err(ApiError::Fail(AgentLinkStatusError::AgentNotFound))) => {
+                return Err(SetupStep::Failed(
+                    "This computer was removed from your account before approval.".into(),
+                ));
+            }
+            _ => true,
+        };
+        if retrying != reconnecting {
+            reconnecting = retrying;
+            waiting(reconnecting);
+        }
     }
+}
+
+fn refused_code_step(error: AgentLinkSubmitError) -> SetupStep {
+    let error = match error {
+        AgentLinkSubmitError::CodeNotFound => CodeError::NotFound,
+        AgentLinkSubmitError::CodeExpired => CodeError::Expired,
+        AgentLinkSubmitError::CodeAlreadyUsed => CodeError::AlreadyUsed,
+        AgentLinkSubmitError::AgentVersionNotFound => return SetupStep::UpdateRequired,
+    };
+    SetupStep::EnterCode(Some(error))
 }
 
 async fn provision_secret(socket_path: &str, secret: &str) -> Result<(), String> {
@@ -466,5 +487,34 @@ async fn provision_secret(socket_path: &str, secret: &str) -> Result<(), String>
         Err(response
             .message
             .unwrap_or_else(|| "playitd rejected the secret".to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn switching_codes_discards_an_approval_already_in_flight() {
+        let (updates, mut steps) = tokio::sync::mpsc::unbounded_channel();
+        let (confirm, finish) = oneshot::channel();
+        let (accepted, ()) = tokio::join!(confirm_approval(&updates, finish), async {
+            assert_eq!(steps.recv().await, Some(SetupStep::Approved));
+            // The window discarded this attempt before applying the queued update.
+            drop(confirm);
+        });
+        assert!(!accepted);
+    }
+
+    #[test]
+    fn version_errors_offer_an_update_and_expired_codes_allow_reentry() {
+        assert_eq!(
+            refused_code_step(AgentLinkSubmitError::AgentVersionNotFound),
+            SetupStep::UpdateRequired,
+        );
+        assert_eq!(
+            refused_code_step(AgentLinkSubmitError::CodeExpired),
+            SetupStep::EnterCode(Some(CodeError::Expired)),
+        );
     }
 }

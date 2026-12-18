@@ -49,10 +49,6 @@ if ! xdotool getdisplaygeometry >/dev/null 2>&1; then
     sleep 1
 fi
 
-# The setup screen talks to the playit API to create a claim; this stub keeps it waiting.
-spawn python3 -I "$here/api_stub.py" 8787
-sleep 0.5
-
 # shoot <scenario|none> <name> [wait_secs] [WxH]
 shoot() {
     local scenario=$1 name=$2 wait=${3:-4} size=${4:-}
@@ -80,6 +76,7 @@ for scenario in running empty setup starting error invalid-secret over-limit; do
     shoot "$scenario" "$scenario" 5
 done
 shoot running running-small-640x480 4 640x480
+shoot setup setup-small-640x480 4 640x480
 shoot none unreachable 3
 
 # On Wayland the GUI draws its own title bar. A nested weston shows it.

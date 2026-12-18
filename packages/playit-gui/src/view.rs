@@ -6,24 +6,27 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClickEvent, ClipboardItem, Context,
-    CursorStyle, Decorations, Div, ElementId, FontWeight, HitboxBehavior, Hsla, ImageSource,
-    MouseButton, Pixels, Point, ResizeEdge, Resource, ScrollHandle, ScrollStrategy, SharedString,
-    Size, Stateful, Svg, Task, Tiling, Transformation, UniformListScrollHandle, Window,
-    WindowControls, canvas, div, img, linear_color_stop, linear_gradient, percentage, point,
-    prelude::*, px, svg, uniform_list,
+    CursorStyle, Decorations, Div, ElementId, Entity, FontWeight, HitboxBehavior, Hsla,
+    ImageSource, MouseButton, Pixels, Point, ResizeEdge, Resource, Role, ScrollHandle,
+    ScrollStrategy, SharedString, Size, Stateful, Svg, Task, Tiling, Transformation,
+    UniformListScrollHandle, Window, WindowControls, canvas, div, img, linear_color_stop,
+    linear_gradient, percentage, point, prelude::*, px, svg, uniform_list,
 };
+use gpui_base::input::InputState;
 use playit_ipc::model::{
     AccountStatus, AgentState, CertificateState, LogEntry, LogLevel, NoticeState,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::assets::{Icon, LOGO_MARK, LOGO_WORDMARK};
-use crate::backend::{BackendEvent, CommandOutcome, START_NEEDS_PASSWORD, SetupStep, UiCommand};
+use crate::backend::{BackendEvent, CommandOutcome, START_NEEDS_PASSWORD, UiCommand};
 use crate::state::{
     ACCOUNT_AGENTS_URL, ACCOUNT_UPGRADE_URL, ACCOUNT_URL, AppState, Screen, SessionMode,
     disabled_reason, format_bytes, format_uptime, level_label, log_time_label, new_tunnel_url,
     short_target, tunnel_url,
 };
+
+mod setup;
 
 const SUPPORT_URL: &str = "https://playit.gg/support";
 
@@ -122,7 +125,7 @@ mod theme {
         rgb(0xff8533).into()
     }
     pub fn on_primary() -> Hsla {
-        rgb(0xffffff).into()
+        bg()
     }
     pub fn secondary() -> Hsla {
         rgb(0x3b82f6).into()
@@ -138,9 +141,6 @@ mod theme {
     }
     pub fn online() -> Hsla {
         rgb(0x5fd394).into()
-    }
-    pub fn online_strong() -> Hsla {
-        rgb(0x16a34a).into()
     }
     pub fn progress() -> Hsla {
         rgb(0x22ccf5).into()
@@ -237,7 +237,9 @@ pub struct PlayitWindow {
     show_debug_logs: bool,
     logs_expanded: bool,
     details_expanded: bool,
-    setup_link_opened: bool,
+    code_input: Entity<InputState>,
+    setup_task: Option<Task<()>>,
+    setup_approved: bool,
     dismissed_notices: HashSet<String>,
     toast: Option<(SharedString, Instant)>,
     command_error: Option<String>,
@@ -250,20 +252,21 @@ impl PlayitWindow {
         commands: UnboundedSender<UiCommand>,
         mut events: UnboundedReceiver<BackendEvent>,
         mut outcomes: UnboundedReceiver<CommandOutcome>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let events_task = cx.spawn(async move |this, cx| {
+        let events_task = cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.recv().await {
                 // Logs arrive in bursts, so render once per batch rather than once per line.
                 let mut batch = vec![event];
                 while let Ok(event) = events.try_recv() {
                     batch.push(event);
                 }
-                let updated = this.update(cx, |view, cx| {
+                let updated = this.update_in(cx, |view, window, cx| {
                     for event in batch {
                         view.state.apply(event);
                     }
-                    view.after_state_change();
+                    view.after_state_change(window, cx);
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -318,7 +321,9 @@ impl PlayitWindow {
             show_debug_logs: false,
             logs_expanded: false,
             details_expanded: false,
-            setup_link_opened: false,
+            code_input: Self::create_code_input(window, cx),
+            setup_task: None,
+            setup_approved: false,
             dismissed_notices: HashSet::new(),
             toast: None,
             command_error: None,
@@ -326,11 +331,18 @@ impl PlayitWindow {
         }
     }
 
-    fn after_state_change(&mut self) {
+    fn after_state_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.needs_setup() {
-            self.state.begin_setup();
-            self.setup_link_opened = false;
-            self.send(UiCommand::StartSetup);
+            self.start_setup(window, cx);
+        } else if self.state.setup.is_none() {
+            self.setup_task = None;
+            if self.setup_approved && matches!(self.state.screen(), Screen::Running(_)) {
+                self.setup_approved = false;
+                self.toast = Some((
+                    "This computer is connected to playit".into(),
+                    Instant::now(),
+                ));
+            }
         }
         if self.followed_logs != self.state.logs_received {
             self.scroll_logs_to_end();
@@ -399,18 +411,18 @@ impl PlayitWindow {
         narrow: bool,
         chrome: Option<WindowChrome>,
     ) -> impl IntoElement {
-        let (status_label, status_tone) = match screen {
-            Screen::Running(_) => ("Connected to playit", theme::success()),
-            Screen::Connecting => ("Connecting", theme::info()),
-            Screen::StartingService => ("Starting", theme::info()),
-            Screen::Starting => ("Starting", theme::info()),
-            Screen::Stopping => ("Stopping", theme::info()),
-            Screen::Setup(_) => ("Not set up", theme::neutral()),
-            Screen::Unreachable { .. } => ("Can't connect", theme::danger()),
+        let status = match screen {
+            Screen::Running(_) => Some(pill("Connected to playit", theme::success())),
+            Screen::Connecting => Some(pill("Connecting", theme::info())),
+            Screen::StartingService => Some(pill("Starting", theme::info())),
+            Screen::Starting => Some(pill("Starting", theme::info())),
+            Screen::Stopping => Some(pill("Stopping", theme::info())),
+            Screen::Setup(_) => None,
+            Screen::Unreachable { .. } => Some(pill("Can't connect", theme::danger())),
             // Whenever tunnels can't carry traffic the badge says so; the card says why and
             // whether playit is retrying on its own.
             Screen::InvalidSecret { .. } | Screen::OverLimit { .. } | Screen::Error { .. } => {
-                ("Tunnels offline", theme::warning())
+                Some(pill("Tunnels offline", theme::warning()))
             }
         };
 
@@ -484,7 +496,7 @@ impl PlayitWindow {
                     .gap_3()
                     // The website's pixel-art wordmark, or just its computer when narrow. Both
                     // are drawn at exactly half their bundled size so the pixels stay crisp.
-                    .child(if narrow {
+                    .child(if narrow && status.is_some() {
                         img(ImageSource::Resource(Resource::Embedded(LOGO_MARK.into())))
                             .size(px(32.))
                             .flex_none()
@@ -496,7 +508,7 @@ impl PlayitWindow {
                         .h(px(32.))
                         .flex_none()
                     })
-                    .child(pill(status_label, status_tone)),
+                    .children(status),
             )
             .child(right)
     }
@@ -1274,7 +1286,7 @@ impl PlayitWindow {
         )
     }
 
-    fn render_message(&self, screen: &Screen, cx: &mut Context<Self>) -> Div {
+    fn render_message(&self, screen: &Screen, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut card = MessageCard::default();
 
         match screen {
@@ -1369,7 +1381,12 @@ impl PlayitWindow {
             Screen::Starting => {
                 card.badge = Badge::Spinner;
                 card.tone = theme::info();
-                card.title = "Starting playit".into();
+                card.title = if self.setup_approved {
+                    "Approved! Connecting to playit…"
+                } else {
+                    "Starting playit"
+                }
+                .into();
                 card.body = vec!["This usually takes a few seconds.".into()];
                 if self.state.lifecycle_since.elapsed() >= SLOW_START {
                     card.body.push(
@@ -1446,96 +1463,51 @@ impl PlayitWindow {
                     ButtonStyle::Secondary,
                 ));
             }
-            Screen::Setup(setup) => {
-                card.badge = Badge::Icon(Icon::Link);
-                card.tone = theme::brand();
-                card.title = "Connect playit to your account".into();
-                card.body = vec![
-                    "Link this computer to your playit account to start sharing your servers."
-                        .into(),
-                ];
-                match &setup.step {
-                    SetupStep::Rejected | SetupStep::Failed(_) => {
-                        card.badge = Badge::Icon(Icon::XCircle);
-                        card.tone = theme::danger();
-                        card.body = vec![match &setup.step {
-                            SetupStep::Failed(error) => format!("Setup didn't finish: {error}"),
-                            _ => "Setup was declined in the browser.".to_string(),
-                        }];
-                        card.actions.push(
-                            large(button(
-                                "retry-setup",
-                                "Try again",
-                                ButtonStyle::Primary,
-                                None,
-                            ))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.state.begin_setup();
-                                view.setup_link_opened = false;
-                                view.send(UiCommand::StartSetup);
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                        );
-                    }
-                    step => {
-                        card.steps = Some(setup_progress(step, self.setup_link_opened));
-                        card.waiting = Some(
-                            match step {
-                                SetupStep::Preparing => "Preparing your setup link…",
-                                SetupStep::Approved => "Approved. Finishing setup…",
-                                _ => "Waiting for you to finish in your browser…",
-                            }
-                            .into(),
-                        );
-                        if let Some(url) = setup.url.clone() {
-                            let open_url = url.clone();
-                            card.actions.push(
-                                large(button(
-                                    "open-setup",
-                                    "Open setup page",
-                                    ButtonStyle::Primary,
-                                    Some(Icon::External),
-                                ))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.setup_link_opened = true;
-                                    cx.open_url(&open_url);
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
-                            );
-                            card.link = Some(url);
-                        }
-                    }
-                }
+            Screen::Setup(step) => {
+                let setup = self.render_setup(step, window, cx);
+                return self.message_group(screen, setup, cx);
             }
             Screen::Running(_) => unreachable!("running screen has its own layout"),
         }
 
-        // Every state's card starts at the same height so its heading stays put as the state
-        // changes.
+        self.message_group(screen, card.render(self.details_expanded, cx), cx)
+    }
+
+    fn message_group(
+        &self,
+        screen: &Screen,
+        card: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut group = div()
             .flex()
             .flex_col()
             .gap_4()
             .w(px(CARD_WIDTH))
             .max_w_full()
-            .child(card.render(self.details_expanded, cx));
+            .flex_none()
+            .child(card);
         let has_problems = self
             .state
             .logs
             .iter()
             .any(|entry| matches!(entry.level, LogLevel::Warn | LogLevel::Error));
-        if !self.state.logs.is_empty() && (has_problems || !matches!(screen, Screen::Setup(_))) {
+        let setup = matches!(screen, Screen::Setup(_));
+        if !self.state.logs.is_empty() && (has_problems || !setup) {
             group = group.child(self.render_logs(false, false, cx));
         }
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .items_center()
-            .child(div().flex_none().h(px(CARD_TOP_OFFSET)))
-            .child(group)
+        let column = div().flex().flex_col().flex_1().items_center();
+        if setup {
+            // The spacers collapse when logs need room, keeping the card reachable.
+            column
+                .child(div().flex_1())
+                .child(group)
+                .child(div().flex_1())
+        } else {
+            column
+                .child(div().flex_none().h(px(CARD_TOP_OFFSET)))
+                .child(group)
+        }
     }
 
     fn render_footer(
@@ -1642,7 +1614,7 @@ impl Render for PlayitWindow {
         let screen = self.state.screen();
         let body = match &screen {
             Screen::Running(agent) => self.render_running(agent, compact, narrow, cx),
-            screen => self.render_message(screen, cx),
+            screen => self.render_message(screen, window, cx),
         };
 
         let mut root = div()
@@ -1807,7 +1779,7 @@ fn window_controls(chrome: WindowChrome) -> impl IntoElement {
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(icon(kind, 15., theme::muted()).when(close, |x| {
-                x.group_hover(id, |style| style.text_color(theme::on_primary()))
+                x.group_hover(id, |style| style.text_color(theme::text()))
             }))
     };
     div()
@@ -1994,14 +1966,12 @@ enum Badge {
     Spinner,
 }
 
-/// The card used for every state other than running.
+/// Service status and recovery card.
 struct MessageCard {
     badge: Badge,
     tone: Tone,
     title: SharedString,
     body: Vec<String>,
-    steps: Option<[StepState; 2]>,
-    link: Option<String>,
     command: Option<String>,
     details: Option<String>,
     /// What playit is doing on its own, shown after the actions.
@@ -2018,8 +1988,6 @@ impl Default for MessageCard {
             tone: theme::neutral(),
             title: SharedString::default(),
             body: Vec::new(),
-            steps: None,
-            link: None,
             command: None,
             details: None,
             waiting: None,
@@ -2030,7 +1998,7 @@ impl Default for MessageCard {
 }
 
 impl MessageCard {
-    fn render(self, details_expanded: bool, cx: &mut Context<PlayitWindow>) -> impl IntoElement {
+    fn render(self, details_expanded: bool, cx: &mut Context<PlayitWindow>) -> Div {
         let badge: AnyElement = match self.badge {
             Badge::Icon(kind) => icon(kind, 24., self.tone.text).into_any_element(),
             Badge::Spinner => spinner("badge-spinner", 24., self.tone.text).into_any_element(),
@@ -2084,10 +2052,6 @@ impl MessageCard {
                     })),
             );
 
-        if let Some(steps) = self.steps {
-            card = card.child(render_steps(steps));
-        }
-
         if let Some(command) = self.command {
             let copy = command.clone();
             card =
@@ -2134,52 +2098,6 @@ impl MessageCard {
         }
         if !self.actions.is_empty() {
             card = card.child(div().flex().gap_2().children(self.actions));
-        }
-
-        if let Some(link) = self.link {
-            let copy = link.clone();
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .child("Or open this link on any device:"),
-                    )
-                    .child(
-                        inset()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono_font())
-                                    .text_xs()
-                                    .text_color(theme::link())
-                                    .child(link),
-                            )
-                            .child(
-                                button(
-                                    "copy-link",
-                                    "Copy link",
-                                    ButtonStyle::Secondary,
-                                    Some(Icon::Copy),
-                                )
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        view.setup_link_opened = true;
-                                        view.copy(copy.clone(), "link", cx)
-                                    },
-                                )),
-                            ),
-                    ),
-            );
         }
 
         if let Some(line) = waiting {
@@ -2258,95 +2176,6 @@ impl MessageCard {
 
         card
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StepState {
-    Done,
-    Active,
-    Todo,
-}
-
-/// The two things the user does; the waiting line under the card covers the rest.
-fn setup_progress(step: &SetupStep, link_opened: bool) -> [StepState; 2] {
-    use StepState::*;
-    match step {
-        SetupStep::Preparing => [Active, Todo],
-        SetupStep::WaitingForUserVisit if link_opened => [Done, Active],
-        SetupStep::WaitingForUserVisit => [Active, Todo],
-        SetupStep::WaitingForUser => [Done, Active],
-        SetupStep::Approved => [Done, Done],
-        SetupStep::Rejected | SetupStep::Failed(_) => [Todo, Todo],
-    }
-}
-
-fn render_steps(steps: [StepState; 2]) -> impl IntoElement {
-    const LABELS: [&str; 2] = [
-        "Open the setup page",
-        "Sign in or create a free account, then approve this computer",
-    ];
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .children(
-            steps
-                .into_iter()
-                .zip(LABELS)
-                .enumerate()
-                .map(|(ix, (state, label))| {
-                    // The website's setup wizard: cyan for the current step, green once done, dim until reached.
-                    let (marker_bg, marker_border, marker_fg, text) = match state {
-                        StepState::Done => (
-                            theme::success().surface,
-                            theme::online_strong(),
-                            theme::online(),
-                            theme::muted(),
-                        ),
-                        StepState::Active => (
-                            theme::info().border,
-                            theme::link(),
-                            theme::link_hover(),
-                            theme::text(),
-                        ),
-                        StepState::Todo => (
-                            theme::header_band(),
-                            theme::border_strong(),
-                            theme::faint(),
-                            theme::faint(),
-                        ),
-                    };
-                    let marker = div()
-                        .size(px(24.))
-                        .min_h(px(24.))
-                        .flex_none()
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .border_2()
-                        .border_color(marker_border)
-                        .bg(marker_bg)
-                        .text_color(marker_fg)
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD);
-                    let marker = if state == StepState::Done {
-                        marker.child(icon(Icon::Check, 12., marker_fg))
-                    } else {
-                        marker.child((ix + 1).to_string())
-                    };
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .text_color(text)
-                        .when(state == StepState::Active, |row| {
-                            row.font_weight(FontWeight::MEDIUM)
-                        })
-                        .child(marker)
-                        .child(label)
-                }),
-        )
 }
 
 struct UnreachableGuidance {
@@ -2731,7 +2560,7 @@ fn log_row(entry: &LogEntry, today: chrono::NaiveDate) -> Div {
         )
 }
 
-/// Space above the card on every non-running screen.
+/// Space above service status and recovery cards.
 const CARD_TOP_OFFSET: f32 = 112.;
 
 /// Explains why a tunnel is disabled and, for the reasons we recognize, how to turn it back on.
@@ -3170,6 +2999,10 @@ fn icon_button(id: impl Into<ElementId>, kind: Icon, style: ButtonStyle) -> Stat
 /// A taller button for the main action of a screen.
 fn large(button: Stateful<Div>) -> Stateful<Div> {
     button
+        .role(Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|style| style.border_color(theme::text()))
         .px_4()
         .py_2()
         .text_sm()
