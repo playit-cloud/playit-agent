@@ -76,6 +76,7 @@ for scenario in running empty setup starting error invalid-secret over-limit; do
     shoot "$scenario" "$scenario" 5
 done
 shoot running running-small-640x480 4 640x480
+shoot setup setup-small-640x480 4 640x480
 shoot none unreachable 3
 
 # On Wayland the GUI draws its own title bar. A nested weston shows it.

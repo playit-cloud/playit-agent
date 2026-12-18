@@ -8,6 +8,7 @@
 | `empty.png` | Running with no tunnels, on a guest account |
 | `running-small-640x480.png` | Running at the minimum window size |
 | `setup.png` | First-time setup, waiting for a setup code |
+| `setup-small-640x480.png` | Code entry and its actions at the minimum window size |
 | `starting.png`, `error.png`, `invalid-secret.png`, `over-limit.png` | The agent's other lifecycle states |
 | `unreachable.png` | No daemon on the socket |
 | `wayland-titlebar.png` | Running inside a nested weston, with the title bar the GUI draws on Wayland |

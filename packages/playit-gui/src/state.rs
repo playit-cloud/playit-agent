@@ -7,7 +7,7 @@ use playit_ipc::model::{
     SubscribeResponse,
 };
 
-use crate::backend::{BackendEvent, SetupStep};
+use crate::backend::{BackendEvent, CodeError, SetupStep};
 
 const LOG_CAPACITY: usize = 500;
 pub const ACCOUNT_URL: &str = "https://playit.gg/account";
@@ -18,6 +18,12 @@ pub const LINK_PAGE_URL: &str = "https://playit.gg/account/agents/link";
 /// Letters and digits in a link code, not counting the separators playit.gg may show.
 const LINK_CODE_LEN: usize = 8;
 const NEW_TUNNEL_URL: &str = "https://playit.gg/account/setup/new-tunnel";
+
+/// Validate the same way for the button, Enter and pasted text.
+fn valid_link_code(text: &str) -> bool {
+    let mut symbols = text.trim().bytes().filter(|b| !matches!(b, b'-' | b' '));
+    symbols.clone().count() == LINK_CODE_LEN && symbols.all(|b| b.is_ascii_alphanumeric())
+}
 
 /// The website's page for one tunnel.
 pub fn tunnel_url(tunnel_id: &str) -> String {
@@ -123,11 +129,6 @@ impl AppState {
             BackendEvent::Unreachable { error, start_error } => {
                 self.connection = Connection::Unreachable { error, start_error };
             }
-            BackendEvent::Setup(step) => {
-                if let Some(setup) = &mut self.setup {
-                    *setup = step;
-                }
-            }
         }
     }
 
@@ -160,35 +161,28 @@ impl AppState {
         self.setup = Some(SetupStep::EnterCode(None));
     }
 
-    /// Takes the clipboard's text as a link code. Returns the code to submit, or `None` when
-    /// the clipboard holds no code and the setup screen now says so.
-    pub fn paste_code(&mut self, clipboard: Option<String>) -> Option<String> {
-        self.submit_code(
-            clipboard.as_deref().unwrap_or_default(),
-            "The clipboard has no code. Copy the code from playit.gg, then paste it here.",
-        )
+    pub fn edit_code(&mut self) {
+        if let Some(SetupStep::EnterCode(error)) = &mut self.setup {
+            *error = None;
+        }
+    }
+
+    pub fn can_submit_code(&self, text: &str) -> bool {
+        matches!(
+            self.setup,
+            Some(SetupStep::EnterCode(None | Some(CodeError::Unavailable)))
+        ) && valid_link_code(text)
     }
 
     pub fn enter_code(&mut self, text: &str) -> Option<String> {
-        self.submit_code(
-            text,
-            "That isn't a setup code. Codes are 8 letters and numbers, like ABCD-2345.",
-        )
-    }
-
-    fn submit_code(&mut self, text: &str, refusal: &str) -> Option<String> {
-        let code = text.trim();
-        // The clipboard can hold anything, such as a password. Only text shaped like a link
-        // code is shown and sent to playit.gg.
-        let symbols = code.chars().filter(|c| !matches!(c, '-' | ' '));
-        let is_code_shaped = symbols.clone().count() == LINK_CODE_LEN
-            && symbols.clone().all(|c| c.is_ascii_alphanumeric());
-        if !is_code_shaped {
-            self.setup = Some(SetupStep::EnterCode(Some(refusal.to_string())));
+        if !self.can_submit_code(text) {
+            if matches!(self.setup, Some(SetupStep::EnterCode(None))) {
+                self.setup = Some(SetupStep::EnterCode(Some(CodeError::Invalid)));
+            }
             return None;
         }
-        self.setup = Some(SetupStep::CheckingCode(code.to_string()));
-        Some(code.to_string())
+        self.setup = Some(SetupStep::CheckingCode);
+        Some(text.trim().to_string())
     }
 
     pub fn screen(&self) -> Screen<'_> {
@@ -364,58 +358,56 @@ mod tests {
     }
 
     #[test]
-    fn pasted_code_is_submitted_only_when_the_clipboard_holds_one() {
-        let mut state = connected(AgentLifecycle::WaitingForSecret);
-        state.begin_setup();
-
-        // Text that is not shaped like a code is not submitted, and the screen says why.
-        let not_codes = [
+    fn setup_code_shape_allows_separators_but_rejects_extra_text() {
+        for code in ["abcd2345", " ABCD-2345\n", "AB CD 23 45"] {
+            assert!(valid_link_code(code));
+        }
+        for text in [
             "",
             " \n",
             "ABCD-234",
             "ABCD-23456",
             "hunter2!",
             "https://playit.gg",
-        ];
-        for clipboard in not_codes
-            .map(|text| Some(text.to_string()))
-            .into_iter()
-            .chain([None])
-        {
-            assert_eq!(state.paste_code(clipboard), None);
-            assert!(matches!(
-                state.screen(),
-                Screen::Setup(SetupStep::EnterCode(Some(_)))
-            ));
+        ] {
+            assert!(!valid_link_code(text));
         }
-
-        // A code is submitted without surrounding whitespace and shown while it's checked.
-        assert_eq!(
-            state.paste_code(Some(" ABCD-2345\n".into())),
-            Some("ABCD-2345".to_string())
-        );
-        assert!(matches!(
-            state.screen(),
-            Screen::Setup(SetupStep::CheckingCode(code)) if code == "ABCD-2345"
-        ));
     }
 
     #[test]
-    fn typed_code_is_submitted_only_when_shaped_like_one() {
+    fn editing_clears_errors_and_only_explicit_submission_checks_the_code() {
         let mut state = connected(AgentLifecycle::WaitingForSecret);
         state.begin_setup();
-
         assert_eq!(state.enter_code("ABCD-23"), None);
-        assert!(matches!(
-            state.screen(),
-            Screen::Setup(SetupStep::EnterCode(Some(_)))
-        ));
+        assert_eq!(
+            state.setup,
+            Some(SetupStep::EnterCode(Some(CodeError::Invalid)))
+        );
+        state.edit_code();
+        assert_eq!(state.setup, Some(SetupStep::EnterCode(None)));
+        assert_eq!(state.enter_code(" ABCD-2345 "), Some("ABCD-2345".into()));
+        assert_eq!(state.enter_code("12345678"), None);
+        state.edit_code();
+        assert_eq!(state.setup, Some(SetupStep::CheckingCode));
+    }
 
-        assert_eq!(state.enter_code("abcd2345"), Some("abcd2345".to_string()));
-        assert!(matches!(
-            state.screen(),
-            Screen::Setup(SetupStep::CheckingCode(code)) if code == "abcd2345"
-        ));
+    #[test]
+    fn a_refused_code_needs_an_edit_but_a_network_error_can_retry() {
+        let mut state = connected(AgentLifecycle::WaitingForSecret);
+        for error in [
+            CodeError::NotFound,
+            CodeError::AlreadyUsed,
+            CodeError::Expired,
+        ] {
+            state.setup = Some(SetupStep::EnterCode(Some(error)));
+            assert!(!state.can_submit_code("abcd2345"));
+            assert_eq!(state.enter_code("abcd2345"), None);
+            assert_eq!(state.setup, Some(SetupStep::EnterCode(Some(error))));
+            state.edit_code();
+            assert!(state.can_submit_code("abcd2346"));
+        }
+        state.setup = Some(SetupStep::EnterCode(Some(CodeError::Unavailable)));
+        assert_eq!(state.enter_code("abcd2345"), Some("abcd2345".into()));
     }
 
     #[test]
