@@ -6,11 +6,14 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClickEvent, ClipboardItem, Context,
-    CursorStyle, Decorations, Div, ElementId, FocusHandle, FontWeight, HitboxBehavior, Hsla,
-    ImageSource, KeyDownEvent, MouseButton, Pixels, Point, ResizeEdge, Resource, ScrollHandle,
+    CursorStyle, Decorations, Div, ElementId, Entity, Focusable, FontWeight, HitboxBehavior, Hsla,
+    ImageSource, MouseButton, Pixels, Point, ResizeEdge, Resource, Role, ScrollHandle,
     ScrollStrategy, SharedString, Size, Stateful, Svg, Task, Tiling, Transformation,
     UniformListScrollHandle, Window, WindowControls, canvas, div, img, linear_color_stop,
     linear_gradient, percentage, point, prelude::*, px, svg, uniform_list,
+};
+use gpui_base::input::{
+    Escape, Input, InputAccessibility, InputEditorStyle, InputEvent, InputState,
 };
 use playit_ipc::model::{
     AccountStatus, AgentState, CertificateState, LogEntry, LogLevel, NoticeState,
@@ -239,9 +242,7 @@ pub struct PlayitWindow {
     show_debug_logs: bool,
     logs_expanded: bool,
     details_expanded: bool,
-    /// The setup code being typed, and the field it's typed into.
-    code_input: String,
-    code_focus: FocusHandle,
+    code_input: Entity<InputState>,
     dismissed_notices: HashSet<String>,
     toast: Option<(SharedString, Instant)>,
     command_error: Option<String>,
@@ -254,6 +255,7 @@ impl PlayitWindow {
         commands: UnboundedSender<UiCommand>,
         mut events: UnboundedReceiver<BackendEvent>,
         mut outcomes: UnboundedReceiver<CommandOutcome>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let events_task = cx.spawn(async move |this, cx| {
@@ -311,6 +313,18 @@ impl PlayitWindow {
             }
         });
 
+        let code_input = cx.new(|cx| setup_code_input(window, cx));
+        cx.subscribe_in(
+            &code_input,
+            window,
+            |view, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.enter_code(window, cx);
+                }
+            },
+        )
+        .detach();
+
         Self {
             state,
             commands,
@@ -322,8 +336,7 @@ impl PlayitWindow {
             show_debug_logs: false,
             logs_expanded: false,
             details_expanded: false,
-            code_input: String::new(),
-            code_focus: cx.focus_handle(),
+            code_input,
             dismissed_notices: HashSet::new(),
             toast: None,
             command_error: None,
@@ -350,60 +363,26 @@ impl PlayitWindow {
         }
     }
 
-    fn submit_code(&mut self, code: Option<String>) {
-        if let Some(code) = code {
-            self.code_input.clear();
-            self.send(UiCommand::SubmitLinkCode(code));
-        }
+    fn enter_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = self.state.enter_code(&self.code_input.read(cx).value());
+        self.submit_code(code, window, cx);
     }
 
-    /// Edits the setup code field. Keys it doesn't use, such as shortcuts, pass through.
-    fn code_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        let modifiers = &keystroke.modifiers;
-        match keystroke.key.as_str() {
-            "enter" => {
-                let code = self.state.enter_code(&self.code_input);
-                self.submit_code(code);
-            }
-            "backspace" => {
-                self.code_input.pop();
-            }
-            "v" if modifiers.secondary(cx) => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.insert_code_text(&text);
-                }
-            }
-            _ if !(modifiers.control || modifiers.alt || modifiers.platform) => {
-                let Some(text) = &keystroke.key_char else {
-                    return;
-                };
-                self.insert_code_text(text);
-            }
-            _ => return,
+    fn submit_code(&mut self, code: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(code) = code {
+            window.blur(cx);
+            self.code_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.send(UiCommand::SubmitLinkCode(code));
         }
-        cx.stop_propagation();
         cx.notify();
     }
 
-    fn insert_code_text(&mut self, text: &str) {
-        for c in text
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        {
-            if self.code_input.len() >= CODE_INPUT_MAX_LEN {
-                break;
-            }
-            self.code_input.push(c);
-        }
-    }
-
     fn render_code_input(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let focused = self.code_focus.is_focused(window);
-        let empty = self.code_input.is_empty();
+        let focus = self.code_input.focus_handle(cx);
+        let focused = focus.is_focused(window);
         let field = div()
             .id("code-input")
-            .track_focus(&self.code_focus)
             .flex()
             .flex_1()
             .items_center()
@@ -420,36 +399,22 @@ impl PlayitWindow {
             .cursor(CursorStyle::IBeam)
             .font_family(mono_font())
             .text_size(px(15.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _, window, cx| {
-                    window.focus(&view.code_focus, cx);
-                    cx.notify();
-                }),
-            )
-            .on_key_down(
-                cx.listener(|view, event: &KeyDownEvent, _, cx| view.code_key_down(event, cx)),
-            )
-            .when(!empty, |field| field.child(self.code_input.clone()))
-            .when(focused, |field| {
-                field.child(div().flex_none().w(px(2.)).h(px(18.)).bg(theme::text()))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                focus.focus(window, cx)
             })
-            .when(empty, |field| {
-                field.child(div().text_color(theme::placeholder()).child("ABCD-2345"))
-            });
+            .when(focused, |field| {
+                field.on_mouse_down_out(|_, window, cx| window.blur(cx))
+            })
+            .on_action(|_: &Escape, window, cx| window.blur(cx))
+            .child(Input::new(&self.code_input));
         div()
             .flex()
             .items_center()
             .gap_2()
             .child(field)
             .child(
-                large(button("submit-code", "Connect", ButtonStyle::Primary, None)).on_click(
-                    cx.listener(|view, _, _, cx| {
-                        let code = view.state.enter_code(&view.code_input);
-                        view.submit_code(code);
-                        cx.notify();
-                    }),
-                ),
+                large(button("submit-code", "Connect", ButtonStyle::Primary, None))
+                    .on_click(cx.listener(|view, _, window, cx| view.enter_code(window, cx))),
             )
             .into_any_element()
     }
@@ -1557,10 +1522,8 @@ impl PlayitWindow {
                 card.badge = Badge::Icon(Icon::Link);
                 card.tone = theme::brand();
                 card.title = "Connect playit to your account".into();
-                card.body = vec![
-                    "Get a setup code at playit.gg/account/agents/link, copy it, then paste it here."
-                        .into(),
-                ];
+                card.body =
+                    vec!["Type or paste the setup code from playit.gg/account/agents/link.".into()];
                 match step {
                     SetupStep::Rejected | SetupStep::Failed(_) => {
                         card.badge = Badge::Icon(Icon::XCircle);
@@ -1602,12 +1565,11 @@ impl PlayitWindow {
                                 ButtonStyle::Secondary,
                                 Some(Icon::Copy),
                             ))
-                            .on_click(cx.listener(|view, _, _, cx| {
+                            .on_click(cx.listener(|view, _, window, cx| {
                                 let clipboard =
                                     cx.read_from_clipboard().and_then(|item| item.text());
                                 let code = view.state.paste_code(clipboard);
-                                view.submit_code(code);
-                                cx.notify();
+                                view.submit_code(code, window, cx);
                             }))
                             .into_any_element(),
                         );
@@ -1771,13 +1733,6 @@ impl Render for PlayitWindow {
                 })
             }
         };
-        // The code field takes the keyboard while it's waiting for a code, unless something
-        // else already has it.
-        if matches!(self.state.screen(), Screen::Setup(SetupStep::EnterCode(_)))
-            && window.focused(cx).is_none()
-        {
-            window.focus(&self.code_focus, cx);
-        }
         let screen = self.state.screen();
         let body = match &screen {
             Screen::Running(agent) => self.render_running(agent, compact, narrow, cx),
@@ -2427,9 +2382,31 @@ fn setup_progress(step: &SetupStep) -> [StepState; 2] {
     }
 }
 
+fn setup_code_input(window: &mut Window, cx: &mut Context<InputState>) -> InputState {
+    let mut input = InputState::new(window, cx)
+        .placeholder("ABCD-2345")
+        .autocorrect(false)
+        .validate(|text, _| {
+            text.len() <= CODE_INPUT_MAX_LEN
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b' '))
+        });
+    input.set_editor_style(InputEditorStyle {
+        foreground: theme::text(),
+        muted_foreground: theme::placeholder(),
+        selection: theme::info().strong.opacity(0.35),
+        ..Default::default()
+    });
+    input.set_accessibility(
+        InputAccessibility::new(Some(Role::TextInput)).with_label(Some("Setup code".into())),
+    );
+    input
+}
+
 fn render_steps(steps: [StepState; 2]) -> impl IntoElement {
     const LABELS: [&str; 2] = [
-        "Paste the code from playit.gg",
+        "Enter the code from playit.gg",
         "Approve this computer in your browser",
     ];
     div()
@@ -3317,6 +3294,10 @@ fn icon_button(id: impl Into<ElementId>, kind: Icon, style: ButtonStyle) -> Stat
 /// A taller button for the main action of a screen.
 fn large(button: Stateful<Div>) -> Stateful<Div> {
     button
+        .role(Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|style| style.border_color(theme::text()))
         .px_4()
         .py_2()
         .text_sm()

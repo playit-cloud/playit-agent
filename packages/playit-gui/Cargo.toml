@@ -19,6 +19,7 @@ chrono = { workspace = true }
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 gpui = "0.3.0"
+gpui-base = "1.0.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 
 playit-ipc = { path = "../playit-ipc", version = "2.1.1" }
