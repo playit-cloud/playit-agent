@@ -68,8 +68,10 @@ impl<F: Future> TimeoutHelper for F {
 
     #[track_caller]
     fn timeout(self, max: Duration) -> impl Future<Output = Result<Self::Data, SetupError>> {
+        /* Location::caller() inside the closure would report this file */
+        let caller = Location::caller();
         tokio::time::timeout(max, self)
-            .map_err(|_| SetupError::Timeout(TimeoutSource::from_location(Location::caller())))
+            .map_err(move |_| SetupError::Timeout(TimeoutSource::from_location(caller)))
     }
 }
 
@@ -82,8 +84,9 @@ impl<R, E: From<TimeoutSource>, F: Future<Output = Result<R, E>>> TryTimeoutHelp
         self,
         max: Duration,
     ) -> impl Future<Output = Result<Self::Success, Self::Error>> {
+        let caller = Location::caller();
         let fut = tokio::time::timeout(max, self)
-            .map_err(|_| E::from(TimeoutSource::from_location(Location::caller())));
+            .map_err(move |_| E::from(TimeoutSource::from_location(caller)));
 
         async {
             match fut.await {

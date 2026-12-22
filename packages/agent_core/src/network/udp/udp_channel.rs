@@ -29,6 +29,8 @@ pub struct UdpChannel {
     send: Sender<(UdpFlow, Packet)>,
     recv: Receiver<(UdpFlow, Packet)>,
     shared: Arc<Shared>,
+    packets: Packets,
+    socket_opened_ms: u64,
 }
 
 #[derive(Default)]
@@ -54,6 +56,9 @@ struct RecvTask {
 }
 
 impl UdpChannel {
+    /// An establish is sent at least every 10s, so this is 3 missed replies.
+    const MAX_SILENCE_MS: u64 = 30_000;
+
     pub async fn new(packets: Packets) -> Result<Self, std::io::Error> {
         let socket = Arc::new(DualStackUdpSocket::new().await?);
 
@@ -77,7 +82,7 @@ impl UdpChannel {
         tokio::spawn(
             RecvTask {
                 socket,
-                packets,
+                packets: packets.clone(),
                 recv_tx,
                 shared: shared.clone(),
             }
@@ -89,7 +94,24 @@ impl UdpChannel {
             send: send_tx,
             recv: recv_rx,
             shared,
+            packets,
+            socket_opened_ms: now_milli(),
         })
+    }
+
+    /// Moves to a new socket when the server stopped answering. Sending on the old socket keeps a
+    /// dead NAT mapping alive, so waiting does not recover it. The caller must request a new session.
+    pub async fn replace_if_silent(&mut self, now_ms: u64) -> Result<bool, std::io::Error> {
+        let established_ms = self.shared.establish_rx_epoch.load(Ordering::Acquire);
+        let last_alive_ms = established_ms.max(self.socket_opened_ms);
+        if now_ms.saturating_sub(last_alive_ms) < Self::MAX_SILENCE_MS {
+            return Ok(false);
+        }
+
+        /* a failed open also waits MAX_SILENCE_MS before the next attempt */
+        self.socket_opened_ms = now_ms;
+        *self = Self::new(self.packets.clone()).await?;
+        Ok(true)
     }
 
     pub fn time_since_established(&self) -> Option<Duration> {
@@ -244,7 +266,12 @@ impl RecvTask {
         let mut packet = self.packets.allocate_wait().await;
 
         loop {
-            let Ok((bytes, source)) = self.socket.recv_from(packet.full_slice_mut()).await else {
+            /* a dead socket receives nothing, so a dropped channel must end this task */
+            let received = tokio::select! {
+                _ = self.recv_tx.closed() => break,
+                received = self.socket.recv_from(packet.full_slice_mut()) => received,
+            };
+            let Ok((bytes, source)) = received else {
                 udp_errors().recv_io_error.inc();
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
@@ -288,5 +315,36 @@ impl RecvTask {
             }
             packet = self.packets.allocate_wait().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use tokio::net::UdpSocket;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn silent_channel_establishes_from_new_socket() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let details = UdpChannelDetails {
+            tunnel_addr: server.local_addr().unwrap(),
+            token: Arc::new(vec![7; 32]),
+        };
+        let mut buffer = [0u8; 64];
+
+        let mut channel = UdpChannel::new(Packets::new(16)).await.unwrap();
+        let opened_ms = channel.socket_opened_ms;
+        channel.update_session(details.clone()).await;
+        let (_, old_addr) = server.recv_from(&mut buffer).await.unwrap();
+
+        /* under 30s of silence keeps the socket */
+        assert!(!channel.replace_if_silent(opened_ms + 29_999).await.unwrap());
+
+        /* 30s of silence opens a new one */
+        assert!(channel.replace_if_silent(opened_ms + 30_000).await.unwrap());
+        channel.update_session(details).await;
+        let (_, new_addr) = server.recv_from(&mut buffer).await.unwrap();
+        assert_ne!(old_addr, new_addr);
     }
 }

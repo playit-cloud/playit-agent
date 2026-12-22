@@ -57,7 +57,9 @@ impl<I: PacketIO, A: AuthResource> MaintainedControl<I, A> {
             .try_timeout(Duration::from_secs(5))
             .await?;
 
-        if self.last_control_targets == addresses {
+        /* an expired session can be stuck on a dead NAT mapping. Only a new socket gets a new mapping. */
+        let expired = self.control.is_expired().is_some();
+        if !expired && self.last_control_targets == addresses {
             return Ok(false);
         }
 
@@ -71,7 +73,7 @@ impl<I: PacketIO, A: AuthResource> MaintainedControl<I, A> {
             .await?;
 
         let updated = self
-            .replace_connection(connected, false)
+            .replace_connection(connected, expired)
             .try_timeout(Duration::from_secs(5))
             .await?;
 
@@ -238,4 +240,118 @@ impl<I: PacketIO, A: AuthResource> MaintainedControl<I, A> {
 pub enum TunnelControlEvent {
     NewClient(NewClient),
     UdpChannelDetails(UdpChannelDetails),
+}
+
+#[cfg(test)]
+mod test {
+    use message_encoding::MessageEncoding;
+    use playit_agent_proto::AgentSessionId;
+    use playit_agent_proto::control_messages::{AgentRegistered, ControlRequest, Pong};
+    use playit_agent_proto::rpc::ControlRpcMessage;
+    use tokio::net::UdpSocket;
+
+    use super::*;
+    use crate::agent_control::SignedAgentKey;
+
+    #[derive(Clone)]
+    struct FakeAuth {
+        server_addr: SocketAddr,
+    }
+
+    impl AuthResource for FakeAuth {
+        async fn authenticate(&self, _pong: &Pong) -> Result<SignedAgentKey, SetupError> {
+            /* the fake server registers any request that is not a ping, so a keep alive will do */
+            let mut bytes = Vec::new();
+            ControlRequest::AgentKeepAlive(session_id()).write_to(&mut bytes)?;
+            Ok(SignedAgentKey {
+                key: hex::encode(bytes),
+            })
+        }
+
+        async fn get_control_addresses(&self) -> Result<Vec<SocketAddr>, SetupError> {
+            Ok(vec![self.server_addr])
+        }
+    }
+
+    fn session_id() -> AgentSessionId {
+        AgentSessionId {
+            session_id: 1,
+            account_id: 1,
+            agent_id: 1,
+        }
+    }
+
+    /// Answers each ping with a pong and each other request with a registered session.
+    async fn start_fake_server() -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tunnel_addr = socket.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let (len, client_addr) = socket.recv_from(&mut buffer).await.unwrap();
+                let request =
+                    ControlRpcMessage::<ControlRequest>::read_from(&mut &buffer[..len]).unwrap();
+
+                let now = now_milli();
+                let expires_at = now + 90_000;
+                let content = match request.content {
+                    ControlRequest::Ping(ping) => ControlResponse::Pong(Pong {
+                        request_now: ping.now,
+                        server_now: now,
+                        server_id: 1,
+                        data_center_id: 1,
+                        client_addr,
+                        tunnel_addr,
+                        session_expire_at: Some(expires_at),
+                    }),
+                    _ => ControlResponse::AgentRegistered(AgentRegistered {
+                        id: session_id(),
+                        expires_at,
+                    }),
+                };
+
+                let mut response = Vec::new();
+                ControlFeed::Response(ControlRpcMessage {
+                    request_id: request.request_id,
+                    content,
+                })
+                .write_to(&mut response)
+                .unwrap();
+                socket.send_to(&response, client_addr).await.unwrap();
+            }
+        });
+
+        tunnel_addr
+    }
+
+    #[tokio::test]
+    async fn expired_session_moves_to_new_socket_when_control_addresses_are_unchanged() {
+        let auth = FakeAuth {
+            server_addr: start_fake_server().await,
+        };
+        let old_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_socket.local_addr().unwrap();
+        let mut control = MaintainedControl::setup(old_socket, auth).await.unwrap();
+
+        /* a live session keeps its socket */
+        let replaced = control
+            .reload_control_addr(UdpSocket::bind("127.0.0.1:0"))
+            .await
+            .unwrap();
+        assert!(!replaced);
+        assert_eq!(control.control.pong_at_auth.client_addr, old_addr);
+
+        /* an expired session registers from the new socket */
+        control.control.set_expired();
+        let new_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new_addr = new_socket.local_addr().unwrap();
+        let replaced = control
+            .reload_control_addr(async { Ok::<_, SetupError>(new_socket) })
+            .await
+            .unwrap();
+        assert!(replaced);
+        assert_eq!(control.control.pong_at_auth.client_addr, new_addr);
+        assert_eq!(control.control.is_expired(), None);
+    }
 }
