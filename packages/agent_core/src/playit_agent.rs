@@ -196,6 +196,12 @@ impl PlayitAgent {
                     _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                 }
 
+                match udp_channel.replace_if_silent(now_milli()).await {
+                    Ok(true) => tracing::warn!("udp channel got no reply, opened a new socket"),
+                    Ok(false) => {}
+                    Err(error) => tracing::error!(?error, "failed to open a new udp channel socket"),
+                }
+
                 {
                     let udp_needs_renew = match udp_channel.time_since_established() {
                         Some(since) => Duration::from_secs(6) <= since,
