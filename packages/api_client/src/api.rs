@@ -65,6 +65,20 @@ impl<C: PlayitHttpClient> PlayitApiClient<C> {
 		}
 	}
 	#[track_caller]
+	pub fn v1_agents_link_submit(&self, req: ReqAgentsLinkSubmitV1) -> impl std::future::Future<Output = Result<AgentLinkSubmitted, ApiError<AgentLinkSubmitError, C::Error>>> + '_ {
+		let caller = std::panic::Location::caller();
+		async {
+			Self::unwrap(self.client.call(caller, "/v1/agents/link/submit", req).await)
+		}
+	}
+	#[track_caller]
+	pub fn v1_agents_link_status(&self, req: ReqAgentsLinkStatusV1) -> impl std::future::Future<Output = Result<AgentLinkStatusResponse, ApiError<AgentLinkStatusError, C::Error>>> + '_ {
+		let caller = std::panic::Location::caller();
+		async {
+			Self::unwrap(self.client.call(caller, "/v1/agents/link/status", req).await)
+		}
+	}
+	#[track_caller]
 	pub fn info_pops(&self) -> impl std::future::Future<Output = Result<PlayitPops, ApiErrorNoFail<C::Error>>> + '_ {
 		let caller = std::panic::Location::caller();
 		async {
@@ -1070,6 +1084,71 @@ pub enum AccountStatus {
 	EmailNotVerified,
 	#[serde(rename = "verified")]
 	Verified,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct ReqAgentsLinkSubmitV1 {
+	pub code: String,
+	pub agent_details: AgentVariantDetails,
+	pub platform: Platform,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct AgentVariantDetails {
+	pub variant_id: uuid::Uuid,
+	pub version_major: u32,
+	pub version_minor: u32,
+	pub version_patch: u32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct AgentLinkSubmitted {
+	pub agent_id: uuid::Uuid,
+	pub agent_secret_key: String,
+	pub approval_url: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash)]
+pub enum AgentLinkSubmitError {
+	CodeNotFound,
+	CodeExpired,
+	CodeAlreadyUsed,
+	AgentVersionNotFound,
+}
+
+impl std::fmt::Display for AgentLinkSubmitError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{:?}", self)
+	}
+}
+
+impl std::error::Error for AgentLinkSubmitError {
+}
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct ReqAgentsLinkStatusV1 {
+	pub agent_secret_key: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct AgentLinkStatusResponse {
+	pub status: AgentLinkStatus,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash)]
+pub enum AgentLinkStatus {
+	#[serde(rename = "pending")]
+	Pending,
+	#[serde(rename = "approved")]
+	Approved,
+	#[serde(rename = "rejected")]
+	Rejected,
+	#[serde(rename = "expired")]
+	Expired,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash)]
+pub enum AgentLinkStatusError {
+	AgentNotFound,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]

@@ -19,7 +19,8 @@ use playit_agent_core::tls::{CertManager, CertStatus, CertStore};
 use playit_agent_core::utils::now_milli;
 use playit_api_client::PlayitApi;
 use playit_api_client::api::{
-    AccountStatus, ApiResponseError, AuthError, Platform, ProtoRegisterError,
+    AccountStatus, AgentVariantDetails, ApiResponseError, AuthError, Platform, ProtoRegisterError,
+    ReqAgentsLinkSubmitV1,
 };
 use playit_ipc::ipc::{IpcError, get_default_socket_path, protocol_info};
 use playit_ipc::model::{
@@ -183,6 +184,23 @@ impl VersionDetails {
 
     pub fn version_string(&self) -> String {
         format!("{}.{}.{}", self.major, self.minor, self.patch)
+    }
+
+    /// The request that trades a link code from playit.gg for this program's secret key.
+    pub fn link_submit_request(&self, code: String) -> Result<ReqAgentsLinkSubmitV1, String> {
+        Ok(ReqAgentsLinkSubmitV1 {
+            code,
+            agent_details: AgentVariantDetails {
+                variant_id: self
+                    .variant_id
+                    .parse()
+                    .map_err(|error| format!("Invalid variant ID {}: {error}", self.variant_id))?,
+                version_major: self.major,
+                version_minor: self.minor,
+                version_patch: self.patch,
+            },
+            platform: current_platform(),
+        })
     }
 }
 

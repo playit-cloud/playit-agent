@@ -7,14 +7,23 @@ use playit_ipc::model::{
     SubscribeResponse,
 };
 
-use crate::backend::{BackendEvent, SetupStep};
+use crate::backend::{BackendEvent, CodeError, SetupStep};
 
 const LOG_CAPACITY: usize = 500;
 pub const ACCOUNT_URL: &str = "https://playit.gg/account";
 pub const ACCOUNT_AGENTS_URL: &str = "https://playit.gg/account/agents";
 const ACCOUNT_TUNNELS_URL: &str = "https://playit.gg/account/tunnels";
 pub const ACCOUNT_UPGRADE_URL: &str = "https://playit.gg/account/upgrade";
+pub const LINK_PAGE_URL: &str = "https://playit.gg/account/agents/link";
+/// Letters and digits in a link code, not counting the separators playit.gg may show.
+const LINK_CODE_LEN: usize = 8;
 const NEW_TUNNEL_URL: &str = "https://playit.gg/account/setup/new-tunnel";
+
+/// Validate the same way for the button, Enter and pasted text.
+fn valid_link_code(text: &str) -> bool {
+    let mut symbols = text.trim().bytes().filter(|b| !matches!(b, b'-' | b' '));
+    symbols.clone().count() == LINK_CODE_LEN && symbols.all(|b| b.is_ascii_alphanumeric())
+}
 
 /// The website's page for one tunnel.
 pub fn tunnel_url(tunnel_id: &str) -> String {
@@ -47,12 +56,6 @@ pub enum Connection {
     Connected,
 }
 
-#[derive(Clone, Debug)]
-pub struct SetupState {
-    pub url: Option<String>,
-    pub step: SetupStep,
-}
-
 /// What the window shows, derived from the connection and the agent lifecycle.
 pub enum Screen<'a> {
     Connecting,
@@ -61,7 +64,7 @@ pub enum Screen<'a> {
         error: &'a str,
         start_error: Option<&'a str>,
     },
-    Setup(&'a SetupState),
+    Setup(&'a SetupStep),
     InvalidSecret {
         message: &'a str,
     },
@@ -86,7 +89,7 @@ pub struct AppState {
     pub logs: VecDeque<LogEntry>,
     /// Every log entry received, including those since dropped from `logs`.
     pub logs_received: u64,
-    pub setup: Option<SetupState>,
+    pub setup: Option<SetupStep>,
     /// When the agent entered its current lifecycle state, to notice slow starts.
     pub lifecycle_since: Instant,
 }
@@ -126,14 +129,6 @@ impl AppState {
             BackendEvent::Unreachable { error, start_error } => {
                 self.connection = Connection::Unreachable { error, start_error };
             }
-            BackendEvent::Setup { url, step } => {
-                if let Some(setup) = &mut self.setup {
-                    if url.is_some() {
-                        setup.url = url;
-                    }
-                    setup.step = step;
-                }
-            }
         }
     }
 
@@ -155,7 +150,7 @@ impl AppState {
         self.logs_received += 1;
     }
 
-    /// The daemon is waiting for a secret and no claim is in progress yet.
+    /// The daemon is waiting for a secret and setup has not started yet.
     pub fn needs_setup(&self) -> bool {
         matches!(self.connection, Connection::Connected)
             && matches!(self.lifecycle, AgentLifecycle::WaitingForSecret)
@@ -163,10 +158,31 @@ impl AppState {
     }
 
     pub fn begin_setup(&mut self) {
-        self.setup = Some(SetupState {
-            url: None,
-            step: SetupStep::Preparing,
-        });
+        self.setup = Some(SetupStep::EnterCode(None));
+    }
+
+    pub fn edit_code(&mut self) {
+        if let Some(SetupStep::EnterCode(error)) = &mut self.setup {
+            *error = None;
+        }
+    }
+
+    pub fn can_submit_code(&self, text: &str) -> bool {
+        matches!(
+            self.setup,
+            Some(SetupStep::EnterCode(None | Some(CodeError::Unavailable)))
+        ) && valid_link_code(text)
+    }
+
+    pub fn enter_code(&mut self, text: &str) -> Option<String> {
+        if !self.can_submit_code(text) {
+            if matches!(self.setup, Some(SetupStep::EnterCode(None))) {
+                self.setup = Some(SetupStep::EnterCode(Some(CodeError::Invalid)));
+            }
+            return None;
+        }
+        self.setup = Some(SetupStep::CheckingCode);
+        Some(text.trim().to_string())
     }
 
     pub fn screen(&self) -> Screen<'_> {
@@ -335,7 +351,63 @@ mod tests {
         assert!(state.needs_setup());
         state.begin_setup();
         assert!(!state.needs_setup());
-        assert!(matches!(state.screen(), Screen::Setup(_)));
+        assert!(matches!(
+            state.screen(),
+            Screen::Setup(SetupStep::EnterCode(None))
+        ));
+    }
+
+    #[test]
+    fn setup_code_shape_allows_separators_but_rejects_extra_text() {
+        for code in ["abcd2345", " ABCD-2345\n", "AB CD 23 45"] {
+            assert!(valid_link_code(code));
+        }
+        for text in [
+            "",
+            " \n",
+            "ABCD-234",
+            "ABCD-23456",
+            "hunter2!",
+            "https://playit.gg",
+        ] {
+            assert!(!valid_link_code(text));
+        }
+    }
+
+    #[test]
+    fn editing_clears_errors_and_only_explicit_submission_checks_the_code() {
+        let mut state = connected(AgentLifecycle::WaitingForSecret);
+        state.begin_setup();
+        assert_eq!(state.enter_code("ABCD-23"), None);
+        assert_eq!(
+            state.setup,
+            Some(SetupStep::EnterCode(Some(CodeError::Invalid)))
+        );
+        state.edit_code();
+        assert_eq!(state.setup, Some(SetupStep::EnterCode(None)));
+        assert_eq!(state.enter_code(" ABCD-2345 "), Some("ABCD-2345".into()));
+        assert_eq!(state.enter_code("12345678"), None);
+        state.edit_code();
+        assert_eq!(state.setup, Some(SetupStep::CheckingCode));
+    }
+
+    #[test]
+    fn a_refused_code_needs_an_edit_but_a_network_error_can_retry() {
+        let mut state = connected(AgentLifecycle::WaitingForSecret);
+        for error in [
+            CodeError::NotFound,
+            CodeError::AlreadyUsed,
+            CodeError::Expired,
+        ] {
+            state.setup = Some(SetupStep::EnterCode(Some(error)));
+            assert!(!state.can_submit_code("abcd2345"));
+            assert_eq!(state.enter_code("abcd2345"), None);
+            assert_eq!(state.setup, Some(SetupStep::EnterCode(Some(error))));
+            state.edit_code();
+            assert!(state.can_submit_code("abcd2346"));
+        }
+        state.setup = Some(SetupStep::EnterCode(Some(CodeError::Unavailable)));
+        assert_eq!(state.enter_code("abcd2345"), Some("abcd2345".into()));
     }
 
     #[test]
