@@ -49,10 +49,6 @@ if ! xdotool getdisplaygeometry >/dev/null 2>&1; then
     sleep 1
 fi
 
-# The setup screen talks to the playit API to create a claim; this stub keeps it waiting.
-spawn python3 -I "$here/api_stub.py" 8787
-sleep 0.5
-
 # shoot <scenario|none> <name> [wait_secs] [WxH]
 shoot() {
     local scenario=$1 name=$2 wait=${3:-4} size=${4:-}

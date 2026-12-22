@@ -111,7 +111,7 @@ pub async fn run_auto_command(
 
     match lifecycle {
         AgentLifecycle::WaitingForSecret => {
-            run_setup_flow(console, target, service_manager).await?;
+            run_setup_flow(console, target, service_manager, None).await?;
         }
         AgentLifecycle::HasInvalidSecret(error) => {
             let should_reset = console
@@ -133,7 +133,7 @@ pub async fn run_auto_command(
 
             reset_service_secret_for_setup(target).await?;
             wait_for_service_waiting_for_secret(target).await?;
-            run_setup_flow(console, target, service_manager).await?;
+            run_setup_flow(console, target, service_manager, None).await?;
         }
         AgentLifecycle::Stopping => {
             return Err(CliError::ServiceError(
@@ -579,7 +579,7 @@ pub async fn ensure_service_waiting_for_secret(
             "The playit service is still starting. Try setup again in a few seconds.".to_string(),
         )),
         AgentLifecycle::Running(_) => Err(CliError::ServiceError(
-            "The playit service already has a configured secret. Run `playit reset` before claiming a new agent."
+            "The playit service already has a configured secret. Run `playit reset` before setting up this agent again."
                 .to_string(),
         )),
         AgentLifecycle::Stopping => Err(CliError::ServiceError(

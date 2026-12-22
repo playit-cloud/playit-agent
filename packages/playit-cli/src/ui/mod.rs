@@ -105,6 +105,25 @@ impl ConsoleUi {
         .map_err(|_| CliError::AnswerNotProvided)?
     }
 
+    /// Reads one line from stdin, trimmed. Fails when stdin is closed.
+    pub async fn read_line(&mut self, prompt: String) -> Result<String, CliError> {
+        tokio::task::spawn_blocking(move || -> Result<String, CliError> {
+            print!("{prompt}");
+            stdout().flush().map_err(CliError::RenderError)?;
+
+            let mut line = String::new();
+            let read = stdin()
+                .read_line(&mut line)
+                .map_err(CliError::RenderError)?;
+            if read == 0 {
+                return Err(CliError::AnswerNotProvided);
+            }
+            Ok(line.trim().to_string())
+        })
+        .await
+        .map_err(|_| CliError::AnswerNotProvided)?
+    }
+
     pub async fn write_error<M: std::fmt::Display, E: std::fmt::Debug>(
         &mut self,
         msg: M,
