@@ -19,13 +19,13 @@ use playit_agent_core::tls::{CertManager, CertStatus, CertStore};
 use playit_agent_core::utils::now_milli;
 use playit_api_client::PlayitApi;
 use playit_api_client::api::{
-    AccountStatus, ApiResponseError, AuthError, Platform, ProtoRegisterError,
+    AccountStatus, ApiResponseError, AuthError, Platform, PortType, ProtoRegisterError,
 };
 use playit_ipc::ipc::{IpcError, get_default_socket_path, protocol_info};
 use playit_ipc::model::{
     AccountStatus as ServiceAccountStatus, AgentLifecycle, AgentState, CertificateState,
     ConnectionStats, NoticeState, PendingTunnelState, ServiceError, ServiceErrorCode, ServicePhase,
-    ServiceStatus, ServiceUpdate, TunnelState,
+    ServiceStatus, ServiceUpdate, TunnelPortType, TunnelState,
 };
 use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc};
@@ -1006,6 +1006,10 @@ async fn broadcast_agent_state(
                                         is_disabled: tunnel.disabled_reason.is_some(),
                                         disabled_reason: tunnel.disabled_reason.as_ref().map(|s| s.to_string()),
                                         certificate,
+                                        name: Some(tunnel.name.clone()),
+                                        tunnel_type: tunnel.tunnel_type.clone(),
+                                        port_type: Some(tunnel_port_type(tunnel.port_type)),
+                                        port_count: Some(tunnel.port_count),
                                     })
                                 })
                                 .collect(),
@@ -1015,6 +1019,10 @@ async fn broadcast_agent_state(
                                 .map(|p| PendingTunnelState {
                                     id: p.id.to_string(),
                                     status_msg: p.status_msg.clone(),
+                                    name: Some(p.name.clone()),
+                                    tunnel_type: p.tunnel_type.clone(),
+                                    port_type: Some(tunnel_port_type(p.port_type)),
+                                    port_count: Some(p.port_count),
                                 })
                                 .collect(),
                             notices: api_data
@@ -1123,6 +1131,14 @@ fn certificate_from_status(status: CertStatus) -> CertificateState {
             renewing,
         },
         CertStatus::Failed { message, retry_at } => CertificateState::Failed { message, retry_at },
+    }
+}
+
+fn tunnel_port_type(port_type: PortType) -> TunnelPortType {
+    match port_type {
+        PortType::Tcp => TunnelPortType::Tcp,
+        PortType::Udp => TunnelPortType::Udp,
+        PortType::Both => TunnelPortType::Both,
     }
 }
 
