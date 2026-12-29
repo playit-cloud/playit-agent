@@ -71,6 +71,15 @@ impl std::fmt::Display for ServiceError {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelPortType {
+    Tcp,
+    Udp,
+    Both,
+}
+
+/// Daemons released before `name`, `tunnel_type`, `port_type` and `port_count` don't send them.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TunnelState {
     /// The tunnel's ID on playit.gg, which addresses its page on the website.
@@ -83,6 +92,16 @@ pub struct TunnelState {
     /// The tunnel can't serve HTTPS until this is `Ready`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<CertificateState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Such as `minecraft-java`. `None` for a plain TCP or UDP tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_type: Option<TunnelPortType>,
+    /// 0 when the tunnel is reached by its domain and has no public ports of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_count: Option<u16>,
 }
 
 impl TunnelState {
@@ -166,6 +185,15 @@ impl CertificateState {
 pub struct PendingTunnelState {
     pub id: String,
     pub status_msg: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// See [`TunnelState::tunnel_type`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_type: Option<TunnelPortType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_count: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -269,7 +297,7 @@ pub struct SubscribeResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{CertificateState, TunnelState};
+    use super::{CertificateState, PendingTunnelState, TunnelPortType, TunnelState};
 
     #[test]
     fn certificate_state_is_optional_and_tagged() {
@@ -347,5 +375,32 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    /// Programs outside this repo read these names and values.
+    #[test]
+    fn tunnel_details_keep_their_wire_format() {
+        let details = serde_json::json!({
+            "name": "Survival",
+            "tunnel_type": "minecraft-java",
+            "port_type": "tcp",
+            "port_count": 1,
+        });
+
+        let mut tunnel = serde_json::to_value(TunnelState::default()).unwrap();
+        let mut pending = serde_json::to_value(PendingTunnelState::default()).unwrap();
+        for state in [&mut tunnel, &mut pending] {
+            let state = state.as_object_mut().unwrap();
+            assert!(!state.contains_key("name"));
+            state.extend(details.as_object().unwrap().clone());
+        }
+
+        let parsed: TunnelState = serde_json::from_value(tunnel.clone()).unwrap();
+        assert_eq!(parsed.port_type, Some(TunnelPortType::Tcp));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), tunnel);
+
+        let parsed: PendingTunnelState = serde_json::from_value(pending.clone()).unwrap();
+        assert_eq!(parsed.port_type, Some(TunnelPortType::Tcp));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), pending);
     }
 }

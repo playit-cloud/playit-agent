@@ -133,6 +133,7 @@ mod unix {
         state.pending_tunnels = vec![PendingTunnelState {
             id: "valheim".into(),
             status_msg: "allocating port".into(),
+            ..Default::default()
         }];
         state.notices = vec![NoticeState {
             priority: "low".into(),
