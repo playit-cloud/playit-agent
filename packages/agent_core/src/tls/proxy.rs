@@ -747,7 +747,12 @@ fn upgrade_protocol<B>(req: &Request<B>) -> Option<HeaderValue> {
     if !asks_upgrade {
         return None;
     }
-    req.headers().get(header::UPGRADE).cloned()
+    // Only WebSocket is relayed. After any other upgrade, such as h2c, the relayed bytes are
+    // further HTTP requests, which would reach the local server without set_forwarding_headers.
+    req.headers()
+        .get(header::UPGRADE)
+        .filter(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        .cloned()
 }
 
 /// HTTP/2 may send each cookie as its own header, but HTTP/1.1 servers expect one
