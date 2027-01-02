@@ -317,6 +317,23 @@ async fn websocket_upgrade_is_relayed() {
     open_websocket(context(Upstream::Http(addr)), Timeouts::default()).await;
 }
 
+#[test]
+fn only_websocket_upgrades_are_relayed() {
+    let asks_for = |protocol: &str| {
+        let request = Request::get("/")
+            .header(header::CONNECTION, "Upgrade, HTTP2-Settings")
+            .header(header::UPGRADE, protocol)
+            .body(())
+            .unwrap();
+        upgrade_protocol(&request).is_some()
+    };
+    assert!(asks_for("websocket"));
+    assert!(asks_for("WebSocket"));
+    assert!(!asks_for("h2c"));
+    assert!(!asks_for("h2c, websocket"));
+    assert!(!asks_for("TLS/1.2"));
+}
+
 #[tokio::test]
 async fn cancelling_the_session_closes_upgraded_connections() {
     let (addr, upstream_closed) = websocket_upstream().await;
